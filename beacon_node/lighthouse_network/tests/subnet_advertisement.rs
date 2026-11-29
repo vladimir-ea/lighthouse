@@ -28,6 +28,7 @@ async fn build_network(
     let (network, globals) = Network::<E>::new(
         runtime.task_executor.clone(),
         Context {
+            genesis_time: 0,
             config: Arc::new(config),
             enr_fork_id: EnrForkId {
                 fork_digest: context.current_fork_digest(),

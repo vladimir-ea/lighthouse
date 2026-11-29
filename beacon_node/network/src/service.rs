@@ -22,7 +22,7 @@ use lighthouse_network::rpc::RequestType;
 use lighthouse_network::rpc::StatusMessage;
 use lighthouse_network::rpc::methods;
 use lighthouse_network::rpc::methods::RpcResponse;
-use lighthouse_network::service::Network;
+use lighthouse_network::service::{GossipOrigin, Network};
 use lighthouse_network::types::{GossipKind, PubsubPartialMessage};
 use lighthouse_network::{
     Context, PeerAction, PubsubMessage, ReportSource, Response, Subnet,
@@ -115,6 +115,12 @@ pub enum NetworkMessage<E: EthSpec> {
         message_id: MessageId,
         /// The result of the validation
         validation_result: MessageAcceptance,
+    },
+    /// Consensus verdict on a locally reconstructed whole message.
+    ReconstructedVerdict {
+        id: MessageId,
+        verdict: MessageAcceptance,
+        origin: GossipOrigin,
     },
     /// Reports validation failure of a partial message.
     PartialValidationFailure {
@@ -311,6 +317,7 @@ impl<T: BeaconChainTypes> NetworkService<T> {
 
         // construct the libp2p service context
         let service_context = Context {
+            genesis_time: beacon_chain.genesis_time,
             config: config.clone(),
             enr_fork_id,
             fork_context: fork_context.clone(),
@@ -352,6 +359,7 @@ impl<T: BeaconChainTypes> NetworkService<T> {
         let network_send = network_senders.network_send();
 
         let network_beacon_processor = Arc::new(NetworkBeaconProcessor {
+            origin: Default::default(),
             beacon_processor_send,
             duplicate_cache: DuplicateCache::default(),
             chain: beacon_chain.clone(),
@@ -561,6 +569,7 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                 self.send_status(&[peer_id]);
             }
             NetworkEvent::PubsubMessage {
+                origin,
                 id,
                 source,
                 message,
@@ -581,6 +590,7 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                             attestation.data(),
                         );
                         self.handle_gossip(
+                            origin,
                             id,
                             source,
                             message,
@@ -593,6 +603,7 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                     _ => {
                         // all else is handled by the router
                         self.handle_gossip(
+                            origin,
                             id,
                             source,
                             message,
@@ -687,6 +698,11 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                     validation_result,
                 );
             }
+            NetworkMessage::ReconstructedVerdict {
+                id,
+                verdict,
+                origin,
+            } => self.libp2p.reconstructed_verdict(id, verdict, origin),
             NetworkMessage::PartialValidationFailure {
                 propagation_source,
                 gossip_topic,
@@ -1426,6 +1442,7 @@ impl<T: BeaconChainTypes> NetworkService<T> {
     /// else, we propagate **and** import into the beacon chain.
     fn handle_gossip(
         &mut self,
+        origin: GossipOrigin,
         message_id: MessageId,
         peer_id: PeerId,
         gossip_message: PubsubMessage<T::EthSpec>,
@@ -1442,6 +1459,7 @@ impl<T: BeaconChainTypes> NetworkService<T> {
             .unwrap_or_default();
         let wall = received_wall.duration_since(UNIX_EPOCH).unwrap_or_default();
         let wall_ns = u64::try_from(wall.as_nanos()).unwrap_or(u64::MAX);
+        let processor = self.network_beacon_processor.with_gossip_origin(origin);
         match gossip_message {
             PubsubMessage::AggregateAndProofAttestation(aggregate_and_proof) => {
                 let pq = matches!(
@@ -1478,7 +1496,7 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                         received_at,
                     );
                 }
-                let result = self.network_beacon_processor.send_aggregated_attestation(
+                let result = processor.send_aggregated_attestation(
                     message_id.clone(),
                     peer_id,
                     *aggregate_and_proof,
@@ -1681,19 +1699,16 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                 ),
             PubsubMessage::ExecutionPayload(signed_execution_payload_envelope) => {
                 trace!(%peer_id, "Received a signed execution payload envelope");
-                self.handle_beacon_processor_send_result(
-                    self.network_beacon_processor.send_gossip_execution_payload(
-                        message_id,
-                        peer_id,
-                        signed_execution_payload_envelope,
-                        seen_timestamp,
-                    ),
-                )
+                self.handle_beacon_processor_send_result(processor.send_gossip_execution_payload(
+                    message_id,
+                    peer_id,
+                    signed_execution_payload_envelope,
+                    seen_timestamp,
+                ))
             }
             PubsubMessage::ExecutionPayloadPq(envelope) => self
                 .handle_beacon_processor_send_result(
-                    self.network_beacon_processor
-                        .send_gossip_execution_payload_pq(message_id, peer_id, envelope),
+                    processor.send_gossip_execution_payload_pq(message_id, peer_id, envelope),
                 ),
             PubsubMessage::ExecutionProof(execution_proof) => {
                 trace!(%peer_id, "Received an execution proof");

@@ -343,6 +343,7 @@ impl TestRig {
 
         let duplicate_cache = DuplicateCache::default();
         let network_beacon_processor = NetworkBeaconProcessor {
+            origin: Default::default(),
             beacon_processor_send: beacon_processor_tx.clone(),
             duplicate_cache: duplicate_cache.clone(),
             chain: harness.chain.clone(),
@@ -530,6 +531,7 @@ impl TestRig {
         let (network_tx, _network_rx) = mpsc::unbounded_channel();
         let (sync_tx, _sync_rx) = mpsc::unbounded_channel();
         let processor = Arc::new(NetworkBeaconProcessor {
+            origin: Default::default(),
             beacon_processor_send: BeaconProcessorSend(beacon_processor_tx),
             duplicate_cache: DuplicateCache::default(),
             chain: self.chain.clone(),
@@ -1797,8 +1799,8 @@ async fn verified_pq_gossip_aggregates_reach_proposal_pool() {
     let mut state = harness.get_current_state();
     let peer = junk_peer_id();
 
-    // Exercise the individual and batch conversions, then the actual reprocessing callback.
-    for slot in (1..=3).map(Slot::new) {
+    // Exercise individual, batch, deferred, and reconstructed aggregate validation.
+    for slot in (1..=4).map(Slot::new) {
         harness.set_current_slot(slot);
         let (block, next_state) = harness.make_pq_block(state, slot, &[]).await;
         state = next_state;
@@ -1856,7 +1858,7 @@ async fn verified_pq_gossip_aggregates_reach_proposal_pool() {
         let message_id = MessageId::new(&slot.as_u64().to_le_bytes());
         let seen = harness.chain.slot_clock.now_duration().unwrap();
         let mut missing_block = Some(block);
-        if slot < Slot::new(3) {
+        if slot != Slot::new(3) {
             harness
                 .process_block(slot, block_root, missing_block.take().unwrap())
                 .await
@@ -1893,9 +1895,11 @@ async fn verified_pq_gossip_aggregates_reach_proposal_pool() {
         }
 
         let signed = sign(aggregate.clone());
-        if slot == Slot::new(2) {
+        let reconstructed = slot == Slot::new(4);
+        if slot == Slot::new(2) || reconstructed {
             processor.clone().process_gossip_aggregate_batch(
                 vec![GossipAggregatePackage {
+                    reconstructed,
                     on_discard: None,
                     message_id: message_id.clone(),
                     peer_id: peer,
@@ -1948,15 +1952,18 @@ async fn verified_pq_gossip_aggregates_reach_proposal_pool() {
         assert_eq!(candidate.attestation, aggregate.aggregate);
         assert_eq!(candidate.proof, aggregate.proof);
         assert_eq!(candidate.attesting_indices, vec![validator as u64]);
-        assert!(
-            std::iter::from_fn(|| network_rx.try_recv().ok()).any(|event| {
-                matches!(event, NetworkMessage::ValidationResult {
-                message_id: accepted_id,
-                validation_result: MessageAcceptance::Accept,
-                ..
-            } if accepted_id == message_id)
-            })
-        );
+        let verdicts: Vec<_> = std::iter::from_fn(|| network_rx.try_recv().ok()).collect();
+        if reconstructed {
+            assert!(verdicts.iter().any(|event| matches!(event,
+                NetworkMessage::ReconstructedVerdict { id, verdict: MessageAcceptance::Accept, .. } if id == &message_id)));
+            assert!(!verdicts.iter().any(|event| matches!(
+                event,
+                NetworkMessage::ValidationResult { .. } | NetworkMessage::ReportPeer { .. }
+            )));
+        } else {
+            assert!(verdicts.iter().any(|event| matches!(event,
+                NetworkMessage::ValidationResult { message_id: id, validation_result: MessageAcceptance::Accept, .. } if id == &message_id)));
+        }
     }
 }
 

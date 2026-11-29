@@ -179,11 +179,11 @@ itertools = "0.14"
 kzg = { path = "crypto/kzg" }
 # All leanVM crates must share one protocol revision. Proving runs in process.
 # This revision matches the upstream bindings-v0.19.0 release tag.
+lean_vm = { git = "https://github.com/leanEthereum/leanVM", rev = "351f7ae421529ce164ed747eee1f78bdeaec3e80", features = ["cpu_tiers"] }
 lean_xmss = { git = "https://github.com/leanEthereum/leanVM", rev = "351f7ae421529ce164ed747eee1f78bdeaec3e80" }
 leanvm_claims = { package = "claims", git = "https://github.com/leanEthereum/leanVM", rev = "351f7ae421529ce164ed747eee1f78bdeaec3e80" }
-lean_vm = { git = "https://github.com/leanEthereum/leanVM", rev = "351f7ae421529ce164ed747eee1f78bdeaec3e80", features = ["cpu_tiers"] }
-libp2p = { git = "https://github.com/ethDreamer/rust-libp2p", rev = "5f32482bf2ac5519f3def8f92af1c567c26fefdc", default-features = false, features = ["identify", "yamux", "noise", "dns", "tcp", "tokio", "secp256k1", "macros", "metrics", "quic", "upnp", "gossipsub", "gossipsub-partial-messages"] }
-libp2p-mplex = { git = "https://github.com/ethDreamer/rust-libp2p", rev = "5f32482bf2ac5519f3def8f92af1c567c26fefdc" }
+libp2p = { path = "../rust-libp2p/libp2p", default-features = false, features = ["identify", "yamux", "noise", "dns", "tcp", "tokio", "secp256k1", "macros", "metrics", "quic", "upnp", "gossipsub", "gossipsub-partial-messages", "gossipsub-topic-routing"] }
+libp2p-mplex = { path = "../rust-libp2p/muxers/mplex" }
 lighthouse_network = { path = "beacon_node/lighthouse_network" }
 lighthouse_validator_store = { path = "validator_client/lighthouse_validator_store" }
 lighthouse_version = { path = "common/lighthouse_version" }
@@ -214,8 +214,8 @@ opentelemetry_sdk = "0.30.0"
 operation_pool = { path = "beacon_node/operation_pool" }
 parking_lot = "0.12"
 paste = "1"
-pq_prover = { path = "beacon_node/pq_prover" }
 pq_measurement = { path = "common/pq_measurement" }
+pq_prover = { path = "beacon_node/pq_prover" }
 pretty_reqwest_error = { path = "common/pretty_reqwest_error" }
 prometheus = { version = "0.13", default-features = false }
 proof_engine = { path = "beacon_node/proof_engine" }
@@ -235,6 +235,9 @@ rust_eth_kzg = "0.9"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 safe_arith = "0.1"
+seacast-codec = { git = "https://github.com/gattaca-com/seacast-rs", rev = "8bfb7ce6454b3a793d6ddaf672e4017d6dca0e58" }
+seacast-core = { git = "https://github.com/gattaca-com/seacast-rs", rev = "8bfb7ce6454b3a793d6ddaf672e4017d6dca0e58" }
+seacast-gossipsub = { git = "https://github.com/gattaca-com/seacast-rs", rev = "8bfb7ce6454b3a793d6ddaf672e4017d6dca0e58" }
 sensitive_url = { version = "0.1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -287,8 +290,8 @@ warp = { version = "0.4", default-features = false, features = ["server"] }
 warp_utils = { path = "common/warp_utils" }
 webpki-roots = "1"
 workspace_members = { path = "common/workspace_members" }
-xmss = { path = "crypto/xmss" }
 xdelta3 = { git = "https://github.com/sigp/xdelta3-rs", rev = "fe3906605c87b6c0515bd7c8fc671f47875e3ccc" }
+xmss = { path = "crypto/xmss" }
 yaml_serde = "0.10"
 zeroize = { version = "1", features = ["zeroize_derive", "serde"] }
 zip = { version = "9.0", default-features = false, features = ["deflate"] }

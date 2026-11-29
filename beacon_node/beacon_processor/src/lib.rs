@@ -378,6 +378,8 @@ impl std::fmt::Debug for GossipDiscard {
 /// Items required to verify a batch of aggregated gossip attestations.
 #[derive(Debug)]
 pub struct GossipAggregatePackage<E: EthSpec> {
+    /// A reconstructed aggregate has no whole-message sender to score.
+    pub reconstructed: bool,
     pub message_id: MessageId,
     pub peer_id: PeerId,
     pub aggregate: Box<SignedAggregateAndProof<E>>,

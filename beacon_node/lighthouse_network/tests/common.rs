@@ -122,6 +122,7 @@ pub async fn build_libp2p_instance(
     let executor = task_executor::TaskExecutor::new(rt, exit, shutdown_tx);
     let custody_group_count = chain_spec.custody_requirement;
     let libp2p_context = lighthouse_network::Context {
+        genesis_time: 0,
         config,
         enr_fork_id: EnrForkId::default(),
         fork_context: Arc::new(fork_context(fork_name, &chain_spec)),

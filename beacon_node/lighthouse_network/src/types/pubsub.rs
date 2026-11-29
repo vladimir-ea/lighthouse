@@ -439,6 +439,10 @@ impl<E: EthSpec> PubsubMessage<E> {
                             bls_to_execution_change,
                         )))
                     }
+                    GossipKind::ExecutionPayloadSegment
+                    | GossipKind::BeaconAggregateAndProofSegment => {
+                        Err("segment requires SEACAST reassembly".into())
+                    }
                     GossipKind::ExecutionPayload => {
                         if fork_context.get_fork_from_context_bytes(gossip_topic.fork_digest)
                             == Some(&ForkName::Pq)

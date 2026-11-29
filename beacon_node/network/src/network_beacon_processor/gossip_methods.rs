@@ -37,6 +37,7 @@ use beacon_chain::{
     validator_monitor::{get_block_delay_ms, get_slot_delay_ms},
 };
 use beacon_processor::{Work, WorkEvent};
+use lighthouse_network::service::GossipOrigin;
 use lighthouse_network::{
     Client, GossipTopic, MessageAcceptance, MessageId, PeerAction, PeerId, PubsubMessage,
     PubsubPartialMessage, ReportSource,
@@ -269,6 +270,9 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
 
     /// Penalizes a peer for misbehaviour.
     fn gossip_penalize_peer(&self, peer_id: PeerId, action: PeerAction, msg: &'static str) {
+        if !matches!(self.origin, GossipOrigin::Whole) {
+            return;
+        }
         self.send_network_message(NetworkMessage::ReportPeer {
             peer_id,
             action,
@@ -289,6 +293,14 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         propagation_source: PeerId,
         validation_result: MessageAcceptance,
     ) {
+        if !matches!(self.origin, GossipOrigin::Whole) {
+            self.send_network_message(NetworkMessage::ReconstructedVerdict {
+                id: message_id,
+                verdict: validation_result,
+                origin: self.origin.clone(),
+            });
+            return;
+        }
         self.send_network_message(NetworkMessage::ValidationResult {
             propagation_source,
             message_id,
@@ -728,15 +740,21 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                 }),
             };
 
-            self.process_gossip_aggregate_result(
-                result,
-                package.beacon_block_root,
-                package.message_id,
-                package.peer_id,
-                reprocess_allowance,
-                package.seen_timestamp,
-                package.received_at,
-            );
+            let origin = if package.reconstructed {
+                GossipOrigin::Reconstructed
+            } else {
+                GossipOrigin::Whole
+            };
+            self.with_gossip_origin(origin)
+                .process_gossip_aggregate_result(
+                    result,
+                    package.beacon_block_root,
+                    package.message_id,
+                    package.peer_id,
+                    reprocess_allowance,
+                    package.seen_timestamp,
+                    package.received_at,
+                );
         }
     }
 

@@ -41,6 +41,9 @@ pub const LIGHT_CLIENT_OPTIMISTIC_UPDATE: &str = "light_client_optimistic_update
 pub struct TopicConfig {
     pub enable_light_client_server: bool,
     pub enable_execution_proof: bool,
+    pub segmented_payloads: bool,
+    pub segmented_aggregates: bool,
+    pub seacast_only: bool,
     pub subscribe_all_subnets: bool,
     pub sampling_subnets: HashSet<DataColumnSubnetId>,
 }
@@ -58,6 +61,9 @@ pub fn core_topics_to_subscribe<E: EthSpec>(
         GossipKind::AttesterSlashing,
     ];
     let is_pq = fork_name == ForkName::Pq;
+    if is_pq && opts.segmented_aggregates {
+        topics.push(GossipKind::BeaconAggregateAndProofSegment);
+    }
     if !is_pq {
         topics.push(GossipKind::VoluntaryExit);
     }
@@ -100,6 +106,9 @@ pub fn core_topics_to_subscribe<E: EthSpec>(
 
     if fork_name.gloas_enabled() {
         topics.push(GossipKind::ExecutionPayload);
+        if opts.segmented_payloads {
+            topics.push(GossipKind::ExecutionPayloadSegment);
+        }
         topics.push(GossipKind::ExecutionPayloadBid);
         topics.push(GossipKind::PayloadAttestation);
         topics.push(GossipKind::ProposerPreferences);
@@ -112,6 +121,9 @@ pub fn core_topics_to_subscribe<E: EthSpec>(
         topics.push(GossipKind::InclusionList);
     }
 
+    if opts.seacast_only {
+        topics.retain(|kind| !kind.is_whole_payload_or_aggregate());
+    }
     topics
 }
 
@@ -136,6 +148,8 @@ pub fn is_fork_non_core_topic(topic: &GossipTopic, fork_name: ForkName) -> bool 
         | GossipKind::SignedContributionAndProof
         | GossipKind::BlsToExecutionChange
         | GossipKind::ExecutionPayload
+        | GossipKind::ExecutionPayloadSegment
+        | GossipKind::BeaconAggregateAndProofSegment
         | GossipKind::ExecutionPayloadBid
         | GossipKind::PayloadAttestation
         | GossipKind::ProposerPreferences
@@ -152,6 +166,9 @@ pub fn all_topics_at_fork<E: EthSpec>(fork: ForkName, spec: &ChainSpec) -> Vec<G
     let opts = TopicConfig {
         enable_light_client_server: true,
         enable_execution_proof: true,
+        segmented_payloads: true,
+        segmented_aggregates: true,
+        seacast_only: false,
         subscribe_all_subnets: true,
         sampling_subnets,
     };
@@ -179,6 +196,10 @@ pub enum GossipKind {
     BeaconBlock,
     /// Topic for publishing aggregate attestations and proofs.
     BeaconAggregateAndProof,
+    /// SEACAST chunks of a signed PQ aggregate.
+    BeaconAggregateAndProofSegment,
+    /// SEACAST chunks of a signed execution payload envelope.
+    ExecutionPayloadSegment,
     /// Topic for publishing DataColumnSidecars.
     DataColumnSidecar(DataColumnSubnetId),
     /// Topic for publishing raw attestations on a particular subnet.
@@ -216,6 +237,10 @@ pub enum GossipKind {
 }
 
 impl GossipKind {
+    pub(crate) fn is_whole_payload_or_aggregate(&self) -> bool {
+        matches!(self, Self::ExecutionPayload | Self::BeaconAggregateAndProof)
+    }
+
     pub fn use_partial_messages(&self, config: &NetworkConfig) -> bool {
         match self {
             GossipKind::DataColumnSidecar(_) => config.enable_partial_columns,
@@ -299,6 +324,8 @@ impl GossipTopic {
                 PROPOSER_SLASHING_TOPIC => GossipKind::ProposerSlashing,
                 ATTESTER_SLASHING_TOPIC => GossipKind::AttesterSlashing,
                 BLS_TO_EXECUTION_CHANGE_TOPIC => GossipKind::BlsToExecutionChange,
+                "execution_payload_segment" => GossipKind::ExecutionPayloadSegment,
+                "beacon_aggregate_and_proof_segment" => GossipKind::BeaconAggregateAndProofSegment,
                 EXECUTION_PAYLOAD => GossipKind::ExecutionPayload,
                 EXECUTION_PAYLOAD_BID => GossipKind::ExecutionPayloadBid,
                 PAYLOAD_ATTESTATION => GossipKind::PayloadAttestation,
@@ -367,6 +394,10 @@ impl std::fmt::Display for GossipTopic {
                 format!("{}{}", DATA_COLUMN_SIDECAR_PREFIX, *column_subnet_id)
             }
             GossipKind::BlsToExecutionChange => BLS_TO_EXECUTION_CHANGE_TOPIC.into(),
+            GossipKind::ExecutionPayloadSegment => "execution_payload_segment".into(),
+            GossipKind::BeaconAggregateAndProofSegment => {
+                "beacon_aggregate_and_proof_segment".into()
+            }
             GossipKind::ExecutionPayload => EXECUTION_PAYLOAD.into(),
             GossipKind::PayloadAttestation => PAYLOAD_ATTESTATION.into(),
             GossipKind::ExecutionPayloadBid => EXECUTION_PAYLOAD_BID.into(),
@@ -571,6 +602,9 @@ mod tests {
         TopicConfig {
             enable_light_client_server: false,
             enable_execution_proof: false,
+            segmented_payloads: false,
+            segmented_aggregates: false,
+            seacast_only: false,
             subscribe_all_subnets: false,
             sampling_subnets: sampling_subnets.clone(),
         }
@@ -586,6 +620,29 @@ mod tests {
                 core_topics_to_subscribe::<E>(fork, &topic_config, &spec,)
                     .contains(&GossipKind::BeaconBlock)
             );
+        }
+    }
+
+    #[test]
+    fn seacast_only_topics_across_forks() {
+        let spec = get_spec();
+        let mut opts = get_topic_config(&get_sampling_subnets());
+        opts.segmented_payloads = true;
+        opts.segmented_aggregates = true;
+        opts.seacast_only = true;
+        for fork in ForkName::list_all() {
+            let topics = core_topics_to_subscribe::<E>(fork, &opts, &spec);
+            assert!(!topics.contains(&GossipKind::ExecutionPayload));
+            assert!(!topics.contains(&GossipKind::BeaconAggregateAndProof));
+            assert_eq!(
+                topics.contains(&GossipKind::ExecutionPayloadSegment),
+                fork.gloas_enabled()
+            );
+            assert_eq!(
+                topics.contains(&GossipKind::BeaconAggregateAndProofSegment),
+                fork == ForkName::Pq
+            );
+            assert!(topics.contains(&GossipKind::BeaconBlock));
         }
     }
 

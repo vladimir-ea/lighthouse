@@ -108,6 +108,14 @@ pub fn get_config<E: EthSpec>(
 
     set_network_config(&mut client_config.network, cli_args, &data_dir_ref)?;
 
+    client_config.network.segmented_payloads = cli_args.get_flag("enable-segmented-payload-gossip");
+    client_config.network.segmented_aggregates =
+        cli_args.get_flag("enable-segmented-aggregate-gossip");
+    client_config.network.seacast_payload_only = cli_args.get_flag("seacast-payload-only");
+    client_config.network.seacast_only = cli_args.get_flag("seacast-only");
+    client_config.network.seacast_uplink_mbps =
+        cli_args.get_one::<u32>("seacast-uplink-mbps").copied();
+
     let enable_partial_columns = parse_required::<bool>(cli_args, "enable-partial-columns")?;
 
     if enable_partial_columns {

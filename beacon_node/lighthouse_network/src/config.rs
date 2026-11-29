@@ -153,9 +153,28 @@ pub struct Config {
 
     /// Whether to enable partial data column support.
     pub enable_partial_columns: bool,
+    #[serde(default)]
+    pub segmented_payloads: bool,
+    #[serde(default)]
+    pub segmented_aggregates: bool,
+    #[serde(default)]
+    pub seacast_payload_only: bool,
+    /// Exchange envelopes and aggregates exclusively as SEACAST segments.
+    #[serde(default)]
+    pub seacast_only: bool,
+    #[serde(default)]
+    pub seacast_uplink_mbps: Option<u32>,
 }
 
 impl Config {
+    pub fn use_segmented_payloads(&self) -> bool {
+        self.segmented_payloads || self.seacast_only
+    }
+
+    pub fn use_segmented_aggregates(&self) -> bool {
+        self.segmented_aggregates || self.seacast_only
+    }
+
     /// Sets the listening address to use an ipv4 address. The discv5 ip_mode and table filter are
     /// adjusted accordingly to ensure addresses that are present in the enr are globally
     /// reachable.
@@ -381,6 +400,11 @@ impl Default for Config {
             idontwant_message_size_threshold: DEFAULT_IDONTWANT_MESSAGE_SIZE_THRESHOLD,
             advertise_false_custody_group_count: None,
             enable_partial_columns: false,
+            segmented_payloads: false,
+            segmented_aggregates: false,
+            seacast_payload_only: false,
+            seacast_only: false,
+            seacast_uplink_mbps: None,
         }
     }
 }

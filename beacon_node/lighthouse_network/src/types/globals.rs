@@ -232,6 +232,9 @@ impl<E: EthSpec> NetworkGlobals<E> {
         TopicConfig {
             enable_light_client_server: self.config.enable_light_client_server,
             enable_execution_proof: self.config.enable_execution_proof,
+            segmented_payloads: self.config.use_segmented_payloads(),
+            segmented_aggregates: self.config.use_segmented_aggregates(),
+            seacast_only: self.config.seacast_only,
             subscribe_all_subnets: self.config.subscribe_all_subnets,
             sampling_subnets: self.sampling_subnets.read().clone(),
         }

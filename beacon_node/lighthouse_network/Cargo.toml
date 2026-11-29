@@ -41,6 +41,9 @@ pq_measurement = { workspace = true }
 prometheus-client = "0.25.1"
 rand = { workspace = true }
 regex = { workspace = true }
+seacast-codec = { workspace = true }
+seacast-core = { workspace = true }
+seacast-gossipsub = { workspace = true }
 serde = { workspace = true }
 sha2 = { workspace = true }
 smallvec = { workspace = true }

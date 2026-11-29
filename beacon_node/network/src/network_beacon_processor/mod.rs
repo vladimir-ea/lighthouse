@@ -21,6 +21,7 @@ use lighthouse_network::rpc::methods::{
     DataColumnsByRootRequest, LightClientUpdatesByRangeRequest, PayloadEnvelopesByRangeRequest,
     PayloadEnvelopesByRootRequest,
 };
+use lighthouse_network::service::GossipOrigin;
 use lighthouse_network::service::api_types::CustodyBackfillBatchId;
 use lighthouse_network::{
     Client, GossipTopic, MessageId, NetworkConfig, NetworkGlobals, PeerId, PubsubMessage,
@@ -67,6 +68,7 @@ pub enum InvalidBlockStorage {
 /// The wider `networking` crate should use this struct to interface with the
 /// beacon processor.
 pub struct NetworkBeaconProcessor<T: BeaconChainTypes> {
+    pub(crate) origin: GossipOrigin,
     pub beacon_processor_send: BeaconProcessorSend<T::EthSpec>,
     pub duplicate_cache: DuplicateCache,
     pub chain: Arc<BeaconChain<T>>,
@@ -78,6 +80,28 @@ pub struct NetworkBeaconProcessor<T: BeaconChainTypes> {
 }
 
 impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
+    /// Keep attribution with the work through deferred and batched validation.
+    pub(crate) fn with_gossip_origin(self: &Arc<Self>, origin: GossipOrigin) -> Arc<Self> {
+        if matches!(
+            (&self.origin, &origin),
+            (GossipOrigin::Whole, GossipOrigin::Whole)
+                | (GossipOrigin::Reconstructed, GossipOrigin::Reconstructed)
+        ) {
+            return self.clone();
+        }
+        Arc::new(Self {
+            origin,
+            beacon_processor_send: self.beacon_processor_send.clone(),
+            duplicate_cache: self.duplicate_cache.clone(),
+            chain: self.chain.clone(),
+            network_tx: self.network_tx.clone(),
+            sync_tx: self.sync_tx.clone(),
+            network_globals: self.network_globals.clone(),
+            invalid_block_storage: self.invalid_block_storage.clone(),
+            executor: self.executor.clone(),
+        })
+    }
+
     fn try_send(&self, event: BeaconWorkEvent<T::EthSpec>) -> Result<(), Error<T::EthSpec>> {
         self.beacon_processor_send.try_send(event)
     }
@@ -220,6 +244,7 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             drop_during_sync: true,
             work: Work::GossipAggregate {
                 aggregate: Box::new(GossipAggregatePackage {
+                    reconstructed: !matches!(self.origin, GossipOrigin::Whole),
                     message_id,
                     peer_id,
                     aggregate: Box::new(aggregate),
@@ -1510,6 +1535,7 @@ impl<E: EthSpec> NetworkBeaconProcessor<TestBeaconChainType<E>> {
         let (network_tx, network_rx) = mpsc::unbounded_channel();
 
         let network_beacon_processor = Self {
+            origin: GossipOrigin::Whole,
             beacon_processor_send: beacon_processor_tx,
             duplicate_cache: DuplicateCache::default(),
             chain,

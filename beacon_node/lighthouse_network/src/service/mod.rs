@@ -4,6 +4,7 @@
 #![allow(unreachable_code)]
 
 use self::gossip_cache::GossipCache;
+use self::seacast::{Kind as SeacastKind, WholeGossip};
 use crate::Eth2Enr;
 use crate::config::{GossipsubConfigParams, NetworkLoad, gossipsub_config};
 use crate::discovery::{
@@ -58,12 +59,26 @@ mod gossip_cache;
 pub mod gossipsub_scoring_parameters;
 mod partial_column_header_tracker;
 mod pq_traffic;
+mod seacast;
 pub mod utils;
 
 /// The number of peers we target per subnet for discovery queries.
 pub const TARGET_SUBNET_PEERS: usize = 3;
 
 const MAX_IDENTIFY_ADDRESSES: usize = 10;
+
+/// Origin used to return a validation result to the appropriate gossip transport.
+#[derive(Clone, Debug, Default)]
+pub enum GossipOrigin {
+    #[default]
+    Whole,
+    Reconstructed,
+    /// Publish the original SSZ on the whole topic after consensus validation.
+    ReconstructedPayload {
+        topic: TopicHash,
+        bytes: Arc<[u8]>,
+    },
+}
 
 /// The types of events than can be obtained from polling the behaviour.
 #[derive(Debug)]
@@ -101,6 +116,7 @@ pub enum NetworkEvent<E: EthSpec> {
         response: Response<E>,
     },
     PubsubMessage {
+        origin: GossipOrigin,
         /// The gossipsub message id. Used when propagating blocks after validation.
         id: MessageId,
         /// The peer from which we received this message, not the peer that published it.
@@ -186,6 +202,7 @@ pub struct Network<E: EthSpec> {
     update_gossipsub_scores: tokio::time::Interval,
     /// Optional complete-copy counters, drained on the same task as the gossip callbacks.
     pq_traffic: Option<pq_traffic::PqTraffic>,
+    seacast: Option<seacast::Router<E>>,
     gossip_cache: GossipCache,
     partial_column_header_tracker: PartialColumnHeaderTracker,
     /// This node's PeerId.
@@ -282,7 +299,23 @@ impl<E: EthSpec> Network<E> {
 
         let local_peer_id = network_globals.local_peer_id();
 
-        let pq_traffic = pq_traffic::PqTraffic::new(&ctx.chain_spec, &ctx.fork_context)?;
+        if (config.use_segmented_payloads() || config.use_segmented_aggregates())
+            && config.seacast_uplink_mbps.is_none_or(|n| n == 0)
+        {
+            return Err("SEACAST requires a positive uplink in Mbps".into());
+        }
+        let seacast = seacast::Router::new(
+            config.clone(),
+            ctx.fork_context.clone(),
+            ctx.genesis_time,
+            ctx.chain_spec.get_slot_duration(),
+            ctx.chain_spec.max_payload_size as usize,
+        );
+        let pq_traffic = pq_traffic::PqTraffic::new(
+            &ctx.chain_spec,
+            &ctx.fork_context,
+            config.use_segmented_aggregates(),
+        )?;
 
         let (gossipsub, update_gossipsub_scores) = {
             let thresholds = lighthouse_gossip_thresholds();
@@ -359,6 +392,20 @@ impl<E: EthSpec> Network<E> {
             )
             .map_err(|e| format!("Could not construct gossipsub: {:?}", e))?;
 
+            if seacast.is_some() {
+                let routed = all_topics_for_digests
+                    .iter()
+                    .flatten()
+                    .filter(|topic| match topic.kind() {
+                        GossipKind::ExecutionPayloadSegment => config.use_segmented_payloads(),
+                        GossipKind::BeaconAggregateAndProofSegment => {
+                            config.use_segmented_aggregates()
+                        }
+                        _ => false,
+                    })
+                    .map(|topic| Topic::from(topic.clone()).hash());
+                gossipsub.set_routed_topics(routed, seacast_gossipsub::is_seacast)?;
+            }
             if let Some(traffic) = &pq_traffic {
                 gossipsub = gossipsub.with_payload_observer(traffic.observer());
             }
@@ -543,6 +590,7 @@ impl<E: EthSpec> Network<E> {
             score_settings,
             update_gossipsub_scores,
             pq_traffic,
+            seacast,
             gossip_cache,
             partial_column_header_tracker: PartialColumnHeaderTracker::new(),
             local_peer_id,
@@ -817,6 +865,10 @@ impl<E: EthSpec> Network<E> {
     ///
     /// Returns `true` if the subscription was successful and `false` otherwise.
     pub fn subscribe(&mut self, topic: GossipTopic) -> bool {
+        if self.network_globals.config.seacast_only && topic.kind().is_whole_payload_or_aggregate()
+        {
+            return false;
+        }
         if let Some(subnet) = topic.subnet_id()
             && let Some(&fork) = self
                 .fork_context
@@ -831,6 +883,10 @@ impl<E: EthSpec> Network<E> {
             .write()
             .insert(topic.clone());
 
+        let routed = matches!(
+            topic.kind(),
+            GossipKind::ExecutionPayloadSegment | GossipKind::BeaconAggregateAndProofSegment
+        );
         let topic: Topic = topic.into();
 
         match self.gossipsub_mut().subscribe(&topic) {
@@ -839,6 +895,9 @@ impl<E: EthSpec> Network<E> {
                 false
             }
             Ok(_) => {
+                if routed && let Some(router) = &mut self.seacast {
+                    router.update(&self.swarm.behaviour().gossipsub);
+                }
                 debug!(%topic, "Subscribed to topic");
                 true
             }
@@ -862,9 +921,26 @@ impl<E: EthSpec> Network<E> {
 
     /// Publishes a list of messages on the pubsub (gossipsub) behaviour, choosing the encoding.
     pub fn publish(&mut self, messages: Vec<PubsubMessage<E>>) {
+        if let Some(router) = &mut self.seacast
+            && messages.iter().any(|m| {
+                matches!(
+                    m,
+                    PubsubMessage::ExecutionPayload(_)
+                        | PubsubMessage::ExecutionPayloadPq(_)
+                        | PubsubMessage::AggregateAndProofAttestation(_)
+                )
+            })
+        {
+            router.update(&self.swarm.behaviour().gossipsub);
+        }
         for message in messages {
             for topic in message.topics(GossipEncoding::default(), self.enr_fork_id.fork_digest) {
                 let message_data = message.encode(GossipEncoding::default());
+                if self.seacast.as_ref().is_some_and(|router| {
+                    router.publish(&message, &message_data, topic.fork_digest)
+                }) {
+                    continue;
+                }
                 let payload = message_data.clone();
                 let measurement_start = matches!(
                     topic.kind(),
@@ -1549,7 +1625,24 @@ impl<E: EthSpec> Network<E> {
 
     /// Handle a gossipsub event.
     fn inject_gs_event(&mut self, event: Event) -> Option<NetworkEvent<E>> {
+        if let Event::Subscribed { topic, .. } | Event::Unsubscribed { topic, .. } = &event
+            && let Some(router) = &mut self.seacast
+            && GossipTopic::decode(topic.as_str()).is_ok_and(|t| {
+                matches!(
+                    t.kind(),
+                    GossipKind::ExecutionPayloadSegment
+                        | GossipKind::BeaconAggregateAndProofSegment
+                )
+            })
+        {
+            router.update(&self.swarm.behaviour().gossipsub);
+        }
         match event {
+            Event::Routed { peer, rpc } => {
+                if let Some(router) = &self.seacast {
+                    router.receive(peer, rpc);
+                }
+            }
             Event::Message {
                 propagation_source,
                 message_id: id,
@@ -1597,7 +1690,13 @@ impl<E: EthSpec> Network<E> {
                     }
                     Ok(msg) => {
                         // Notify the network
-                        return Some(NetworkEvent::PubsubMessage {
+                        let router = self.seacast.as_mut().filter(|r| {
+                            GossipTopic::decode(gs_msg.topic.as_str()).is_ok_and(|topic| {
+                                r.subscribed_kind(&msg, topic.fork_digest).is_some()
+                            })
+                        });
+                        let event = NetworkEvent::PubsubMessage {
+                            origin: GossipOrigin::Whole,
                             id,
                             source: propagation_source,
                             topic: gs_msg.topic,
@@ -1605,7 +1704,22 @@ impl<E: EthSpec> Network<E> {
                             received_at,
                             received_wall,
                             decoded_bytes,
-                        });
+                        };
+                        if let Some(router) = router {
+                            match router.receipts.whole(event) {
+                                seacast::Whole::Deliver(event) => return Some(event),
+                                seacast::Whole::Waiting => return None,
+                                seacast::Whole::Accept(id, source) => {
+                                    self.report_message_validation_result(
+                                        &source,
+                                        id,
+                                        MessageAcceptance::Accept,
+                                    );
+                                    return None;
+                                }
+                            }
+                        }
+                        return Some(event);
                     }
                 }
             }
@@ -2280,6 +2394,37 @@ impl<E: EthSpec> Network<E> {
         }
     }
 
+    pub fn reconstructed_verdict(
+        &mut self,
+        id: MessageId,
+        verdict: MessageAcceptance,
+        origin: GossipOrigin,
+    ) {
+        if let Some(source) = self
+            .seacast
+            .as_mut()
+            .and_then(|r| r.receipts.validated(&id, verdict))
+        {
+            self.report_message_validation_result(&source, id, verdict);
+        } else if verdict == MessageAcceptance::Accept
+            && let GossipOrigin::ReconstructedPayload { topic, bytes } = origin
+        {
+            self.publish_whole(topic, bytes);
+        }
+    }
+
+    fn publish_whole(&mut self, topic: TopicHash, bytes: Arc<[u8]>) {
+        if let Err(error) = self.gossipsub_mut().publish(topic.clone(), bytes.to_vec()) {
+            if matches!(error, PublishError::NoPeersSubscribedToTopic)
+                && let Ok(topic) = GossipTopic::decode(topic.as_str())
+            {
+                self.gossip_cache.insert(topic, bytes.to_vec());
+            } else if !matches!(error, PublishError::Duplicate) {
+                debug!(?error, %topic, "Whole publication after SEACAST failed");
+            }
+        }
+    }
+
     /* Networking polling */
     pub async fn next_event(&mut self) -> NetworkEvent<E> {
         loop {
@@ -2289,6 +2434,42 @@ impl<E: EthSpec> Network<E> {
                 Some(event) = self.swarm.next() => {
                     if let Some(event) = self.parse_swarm_event(event) {
                         return event;
+                    }
+                },
+                wake = seacast::poll(&mut self.seacast) => match wake {
+                    seacast::Wake::Refresh => {
+                        if let Some(router) = &mut self.seacast {
+                            router.update(&self.swarm.behaviour().gossipsub);
+                            if let Some(event) = router.receipts.expire() { return event }
+                        }
+                    }
+                    seacast::Wake::Action(action) => match action {
+                        seacast::Action::Write { peer, topic, item, reply } => {
+                            let _ = reply.try_send(self.gossipsub_mut().send_routed(peer, &topic, item).is_ok());
+                        }
+                        seacast::Action::WriteBatch { peer, items, chunks, refused } => {
+                            let gossipsub = self.gossipsub_mut();
+                            let accepted: Vec<bool> = items.into_iter().map(|(topic, item)| gossipsub.send_routed(peer, &topic, item).is_ok()).collect();
+                            let groups: Vec<_> = chunks.into_iter().filter(|&(at, _)| !accepted[at]).map(|(_, group)| group).collect();
+                            if !groups.is_empty() {
+                                let _ = refused.send(seacast::Refused { peer, groups });
+                            }
+                        }
+                        seacast::Action::Fallback { topic, bytes } => self.publish_whole(topic, bytes),
+                        seacast::Action::Penalize(peer) => self.report_peer(&peer, PeerAction::HighToleranceError, ReportSource::Gossipsub, "invalid_seacast_entry"),
+                        seacast::Action::Deliver { msg, source, topic, id, bytes } => {
+                            if !self.seacast.as_mut().is_some_and(|r| r.receipts.reconstructed(&id)) { continue }
+                            let decoded_bytes = bytes.len();
+                            if matches!(msg, PubsubMessage::AggregateAndProofAttestation(_)) && let Some(stamp) = pq_measurement::point() {
+                                pq_measurement::gossip::received_at(topic.as_str(), &format!("0x{}", hex::encode(&id.0)), decoded_bytes, stamp);
+                            }
+                            let origin = if matches!(msg, PubsubMessage::ExecutionPayload(_) | PubsubMessage::ExecutionPayloadPq(_))
+                                && SeacastKind::Payload.whole_gossip(&self.network_globals.config) == WholeGossip::Publish {
+                                GossipOrigin::ReconstructedPayload { topic: topic.clone(), bytes }
+                            } else { GossipOrigin::Reconstructed };
+                            return NetworkEvent::PubsubMessage { origin, id, source, topic, message: msg, decoded_bytes,
+                                received_at: Instant::now(), received_wall: SystemTime::now() };
+                        }
                     }
                 },
                 // perform gossipsub score updates when necessary

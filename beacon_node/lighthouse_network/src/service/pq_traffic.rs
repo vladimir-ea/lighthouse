@@ -14,12 +14,16 @@ pub(super) struct PqTraffic {
 }
 
 impl PqTraffic {
-    pub(super) fn new(spec: &ChainSpec, forks: &ForkContext) -> Result<Option<Self>, String> {
+    pub(super) fn new(
+        spec: &ChainSpec,
+        forks: &ForkContext,
+        segmented: bool,
+    ) -> Result<Option<Self>, String> {
         let Some(recorder) = pq_measurement::global() else {
             return Ok(None);
         };
         // Include configured PQ digests, never arbitrary topics supplied by a remote peer.
-        let names = configured_topics(spec, forks);
+        let names = configured_topics(spec, forks, segmented);
         if names.is_empty() {
             return Ok(None);
         }
@@ -72,17 +76,17 @@ impl PqTraffic {
     }
 }
 
-fn configured_topics(spec: &ChainSpec, forks: &ForkContext) -> Vec<String> {
+fn configured_topics(spec: &ChainSpec, forks: &ForkContext, segmented: bool) -> Vec<String> {
     let mut names = spec
         .all_digest_epochs()
         .filter(|epoch| spec.fork_name_at_epoch(*epoch) == ForkName::Pq)
-        .map(|epoch| {
-            GossipTopic::new(
-                GossipKind::BeaconAggregateAndProof,
-                GossipEncoding::default(),
-                forks.context_bytes(epoch),
-            )
-            .to_string()
+        .flat_map(|epoch| {
+            let digest = forks.context_bytes(epoch);
+            std::iter::once(GossipKind::BeaconAggregateAndProof)
+                .chain(segmented.then_some(GossipKind::BeaconAggregateAndProofSegment))
+                .map(move |kind| {
+                    GossipTopic::new(kind, GossipEncoding::default(), digest).to_string()
+                })
         })
         .collect::<Vec<_>>();
     names.sort_unstable();
@@ -115,11 +119,16 @@ mod tests {
     fn aggregate_traffic_allowlist_uses_configured_pq_digest_only() {
         let mut spec = ChainSpec::mainnet();
         let forks = ForkContext::new::<MainnetEthSpec>(Slot::new(0), Hash256::ZERO, &spec);
-        assert!(configured_topics(&spec, &forks).is_empty());
+        assert!(configured_topics(&spec, &forks, false).is_empty());
         spec.pq_fork_epoch = Some(Epoch::new(0));
         let forks = ForkContext::new::<MainnetEthSpec>(Slot::new(0), Hash256::ZERO, &spec);
-        let topics = configured_topics(&spec, &forks);
+        let topics = configured_topics(&spec, &forks, false);
         assert!(!topics.is_empty());
+        assert!(
+            configured_topics(&spec, &forks, true)
+                .iter()
+                .any(|t| t.contains("/beacon_aggregate_and_proof_segment/"))
+        );
         assert!(topics.iter().all(|topic| {
             topic.contains("/beacon_aggregate_and_proof/") && topic.ends_with("/ssz_snappy")
         }));
@@ -134,7 +143,7 @@ mod tests {
         assert!(
             topics
                 .iter()
-                .all(|topic| !configured_topics(&spec, &other).contains(topic))
+                .all(|topic| !configured_topics(&spec, &other, false).contains(topic))
         );
     }
 }

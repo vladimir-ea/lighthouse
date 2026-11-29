@@ -27,6 +27,7 @@ pub const METADATA_FILENAME: &str = "metadata";
 pub struct Context<'a> {
     pub config: Arc<NetworkConfig>,
     pub enr_fork_id: EnrForkId,
+    pub genesis_time: u64,
     pub fork_context: Arc<ForkContext>,
     pub chain_spec: Arc<ChainSpec>,
     pub libp2p_registry: Option<&'a mut Registry>,
@@ -283,6 +284,14 @@ pub(crate) fn create_whitelist_filter(
         add(BeaconAggregateAndProof);
         add(ProposerSlashing);
         add(AttesterSlashing);
+        if let Some(fork) = fork_context.get_fork_from_context_bytes(fork_digest) {
+            if fork.gloas_enabled() {
+                add(ExecutionPayloadSegment);
+            }
+            if *fork == ForkName::Pq {
+                add(BeaconAggregateAndProofSegment);
+            }
+        }
         add(ExecutionPayload);
         add(ExecutionPayloadBid);
         add(PayloadAttestation);

@@ -315,6 +315,7 @@ impl TestRig {
         } = <_>::default();
 
         let beacon_processor = NetworkBeaconProcessor {
+            origin: Default::default(),
             beacon_processor_send: beacon_processor_tx,
             duplicate_cache: DuplicateCache::default(),
             chain: chain.clone(),

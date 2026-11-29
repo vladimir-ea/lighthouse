@@ -16,6 +16,40 @@ An open-source Ethereum consensus client, written in Rust and maintained by Sigm
 
 ![Banner](https://i.postimg.cc/hjdTGKPd/photo-2020-10-23-09-52-16.jpg)
 
+## SEACAST on pq-devnet-1
+
+This branch can exchange signed execution payload envelopes from Gloas onward and
+signed PQ aggregates as SEACAST chunks. Both features are opt-in. Build with the
+patched `seacast-gossip` checkout of rust-libp2p at `../rust-libp2p`.
+Lighthouse uses its existing GossipSub connections and the `seacast-rs` codec and
+routing state machine.
+
+Add these options to the beacon node command, substituting the node’s uplink in Mbps.
+
+```sh
+--enable-segmented-payload-gossip --enable-segmented-aggregate-gossip --seacast-uplink-mbps 100
+```
+
+Either object type can be enabled independently. Payload producers publish both the whole
+envelope and its chunks by default. With `--seacast-payload-only`, they try chunks first
+and fall back to the whole topic if no segment publication reaches a peer queue.
+While subscribed to the aggregate segment topic, producers publish PQ aggregates only in
+chunks. Receivers send reconstructed objects through Lighthouse’s usual gossip validators.
+The devnet uses bounded first-seen group admission until a block commits to the descriptor.
+
+To use SEACAST exclusively for both envelopes and aggregates, add these beacon node flags.
+
+```sh
+--seacast-only --seacast-uplink-mbps 100
+```
+
+This flag enables both segment topics where supported and disables the ordinary
+whole-envelope and whole-aggregate topics on every fork. The node only exchanges
+these objects with SEACAST peers, including when it relays a validated envelope.
+If there are no SEACAST peers, local publications have no whole-message fallback.
+Envelope segments are available from Gloas onward. Aggregate segments are available
+only on the PQ fork, so aggregate gossip is unavailable on other forks in this mode.
+
 ## Overview
 
 Lighthouse is:
