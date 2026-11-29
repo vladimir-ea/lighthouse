@@ -284,14 +284,6 @@ pub(crate) fn create_whitelist_filter(
         add(BeaconAggregateAndProof);
         add(ProposerSlashing);
         add(AttesterSlashing);
-        if let Some(fork) = fork_context.get_fork_from_context_bytes(fork_digest) {
-            if fork.gloas_enabled() {
-                add(ExecutionPayloadSegment);
-            }
-            if *fork == ForkName::Pq {
-                add(BeaconAggregateAndProofSegment);
-            }
-        }
         add(ExecutionPayload);
         add(ExecutionPayloadBid);
         add(PayloadAttestation);

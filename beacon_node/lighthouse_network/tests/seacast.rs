@@ -68,12 +68,16 @@ fn topic(kind: GossipKind, digest: [u8; 4]) -> TopicHash {
     TopicHash::from_raw(GossipTopic::new(kind, GossipEncoding::default(), digest).to_string())
 }
 
-async fn connect(sender: &mut Network<Spec>, receiver: &mut Network<Spec>) {
+async fn connect(sender: &mut Network<Spec>, receiver: &mut Network<Spec>, quic: bool) {
     let addr = loop {
         if let NetworkEvent::NewListenAddr(addr) = receiver.next_event().await
-            && addr
-                .iter()
-                .any(|p| matches!(p, libp2p::multiaddr::Protocol::Tcp(_)))
+            && addr.iter().any(|p| {
+                matches!(
+                    (quic, p),
+                    (false, libp2p::multiaddr::Protocol::Tcp(_))
+                        | (true, libp2p::multiaddr::Protocol::QuicV1)
+                )
+            })
         {
             break addr;
         }
@@ -145,29 +149,45 @@ async fn exchange(sender_mode: Mode, receiver_mode: Mode) {
             GossipKind::ExecutionPayloadSegment,
             GossipKind::BeaconAggregateAndProofSegment,
         ] {
-            let hash = topic(segment, digest);
-            assert_eq!(
-                node.gossipsub().topics().any(|t| t == &hash),
-                mode != Mode::Legacy
-            );
+            let t = GossipTopic::new(segment, GossipEncoding::default(), digest);
+            let hash = TopicHash::from_raw(t.to_string());
+            assert!(!node.gossipsub().topics().any(|s| s == &hash));
+            assert_eq!(node.is_subscribed(&t), mode != Mode::Legacy);
         }
     }
-    connect(&mut sender, &mut receiver).await;
+    connect(&mut sender, &mut receiver, sender_mode == Mode::SeacastOnly).await;
     let peer = receiver.local_peer_id;
     let segmented_receiver = receiver_mode != Mode::Legacy;
-    let wait_topics = if segmented_receiver {
-        vec![
-            topic(GossipKind::ExecutionPayloadSegment, digest),
-            topic(GossipKind::BeaconAggregateAndProofSegment, digest),
-        ]
+    let whole = topic(GossipKind::ExecutionPayload, digest);
+    let segments = [
+        GossipKind::ExecutionPayloadSegment,
+        GossipKind::BeaconAggregateAndProofSegment,
+    ]
+    .map(|k| GossipTopic::new(k, GossipEncoding::default(), digest));
+    while if segmented_receiver {
+        !segments.iter().all(|t| {
+            sender.waggle_peer_joined(peer, t)
+                && receiver.waggle_peer_joined(sender.local_peer_id, t)
+        })
     } else {
-        vec![topic(GossipKind::ExecutionPayload, digest)]
-    };
-    while !wait_topics
-        .iter()
-        .all(|t| sender.gossipsub().mesh_peers(t).any(|p| *p == peer))
-    {
+        !sender.gossipsub().mesh_peers(&whole).any(|p| *p == peer)
+    } {
         tokio::select! { _ = sender.next_event() => {}, _ = receiver.next_event() => {}, _ = tokio::time::sleep(Duration::from_millis(50)) => {} }
+    }
+    if sender_mode == Mode::SeacastOnly && segmented_receiver {
+        // With the QUIC connection still live, retire and rejoin just the envelope topic.
+        let payload = &segments[0];
+        assert!(receiver.unsubscribe(payload.clone()));
+        while sender.waggle_peer_joined(peer, payload) {
+            tokio::select! { _ = sender.next_event() => {}, _ = receiver.next_event() => {}, _ = tokio::time::sleep(Duration::from_millis(10)) => {} }
+        }
+        assert!(sender.waggle_peer_joined(peer, &segments[1]));
+        assert!(receiver.subscribe(payload.clone()));
+        while !sender.waggle_peer_joined(peer, payload)
+            || !receiver.waggle_peer_joined(sender.local_peer_id, payload)
+        {
+            tokio::select! { _ = sender.next_event() => {}, _ = receiver.next_event() => {}, _ = tokio::time::sleep(Duration::from_millis(10)) => {} }
+        }
     }
     let mut messages = messages(&spec);
     if !segmented_receiver {
@@ -244,7 +264,7 @@ async fn exchange_with_legacy_peer() {
     let mut legacy = node(&runtime, b.path(), spec.clone(), Mode::Legacy).await;
     legacy.subscribe_new_fork_topics(ForkName::Pq, digest);
     strict.subscribe_kind(GossipKind::PayloadAttestation);
-    connect(&mut strict, &mut legacy).await;
+    connect(&mut strict, &mut legacy, false).await;
 
     let whole = [
         GossipKind::ExecutionPayload,
@@ -311,4 +331,40 @@ async fn seacast_only_skips_whole_publication_to_a_legacy_peer() {
     tokio::time::timeout(Duration::from_secs(30), exchange_with_legacy_peer())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn waggle_fork_overlap_retires_only_the_old_digest() {
+    let runtime = TestRuntime::default();
+    let spec = Arc::new(spec_with_all_forks_enabled());
+    let forks = fork_context(ForkName::Pq, &spec);
+    let gloas = forks.context_bytes(spec.gloas_fork_epoch.unwrap());
+    let pq = forks.current_fork_digest();
+    assert_ne!(gloas, pq);
+    let path = tempfile::tempdir().unwrap();
+    let mut bn = node(&runtime, path.path(), spec, Mode::SeacastOnly).await;
+    let payload = |digest| {
+        GossipTopic::new(
+            GossipKind::ExecutionPayloadSegment,
+            GossipEncoding::default(),
+            digest,
+        )
+    };
+    let aggregates = |digest| {
+        GossipTopic::new(
+            GossipKind::BeaconAggregateAndProofSegment,
+            GossipEncoding::default(),
+            digest,
+        )
+    };
+    bn.subscribe_new_fork_topics(ForkName::Gloas, gloas);
+    bn.subscribe_new_fork_topics(ForkName::Pq, pq);
+    assert!(bn.is_subscribed(&payload(gloas)));
+    assert!(!bn.subscribe(aggregates(gloas)));
+    assert!(bn.is_subscribed(&payload(pq)));
+    assert!(bn.is_subscribed(&aggregates(pq)));
+    bn.unsubscribe_from_fork_topics_except(&[pq]);
+    assert!(!bn.is_subscribed(&payload(gloas)));
+    assert!(bn.is_subscribed(&payload(pq)));
+    assert!(bn.is_subscribed(&aggregates(pq)));
 }

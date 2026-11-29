@@ -465,18 +465,19 @@ Options:
           Stable logical node identity shared with its VC; alternatively set
           PQ_MEASUREMENT_NODE_ID.
       --enable-segmented-payload-gossip
-          Exchange signed execution payload envelopes as SEACAST chunks on
-          devnets.
+          Exchange signed execution payload envelopes as SEACAST chunks over
+          Waggle on devnets.
       --enable-segmented-aggregate-gossip
-          Exchange signed PQ aggregates as SEACAST chunks on devnets.
+          Exchange signed PQ aggregates as SEACAST chunks over Waggle on
+          devnets.
       --seacast-uplink-mbps <MBPS>
           Outbound bandwidth in Mbps for the SEACAST send window.
       --seacast-payload-only
           Publish envelopes as chunks only, falling back to whole envelopes if
           no segment can be queued.
       --seacast-only
-          Use SEACAST exclusively for execution payload envelopes and
-          attestation aggregates. Disables both whole-message topics and
+          Use SEACAST over Waggle exclusively for execution payload envelopes
+          and attestation aggregates. Disables both whole-message topics and
           fallback. Segmented aggregates require the PQ fork.
   -V, --version
           Print version

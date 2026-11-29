@@ -744,11 +744,11 @@ pub fn cli_app() -> Command {
         .arg(Arg::new("enable-segmented-payload-gossip")
             .long("enable-segmented-payload-gossip").action(ArgAction::SetTrue)
             .requires("seacast-uplink-mbps")
-            .help("Exchange signed execution payload envelopes as SEACAST chunks on devnets."))
+            .help("Exchange signed execution payload envelopes as SEACAST chunks over Waggle on devnets."))
         .arg(Arg::new("enable-segmented-aggregate-gossip")
             .long("enable-segmented-aggregate-gossip").action(ArgAction::SetTrue)
             .requires("seacast-uplink-mbps")
-            .help("Exchange signed PQ aggregates as SEACAST chunks on devnets."))
+            .help("Exchange signed PQ aggregates as SEACAST chunks over Waggle on devnets."))
         .arg(Arg::new("seacast-uplink-mbps").long("seacast-uplink-mbps")
             .value_parser(clap::value_parser!(u32).range(1..)).value_name("MBPS")
             .help("Outbound bandwidth in Mbps for the SEACAST send window."))
@@ -757,7 +757,7 @@ pub fn cli_app() -> Command {
             .help("Publish envelopes as chunks only, falling back to whole envelopes if no segment can be queued."))
         .arg(Arg::new("seacast-only").long("seacast-only")
             .action(ArgAction::SetTrue).requires("seacast-uplink-mbps")
-            .help("Use SEACAST exclusively for execution payload envelopes and attestation aggregates. \
+            .help("Use SEACAST over Waggle exclusively for execution payload envelopes and attestation aggregates. \
                 Disables both whole-message topics and fallback. Segmented aggregates require the PQ fork."))
         .group(ArgGroup::new("segmented-payloads")
             .args(["enable-segmented-payload-gossip", "seacast-only"]).multiple(true))

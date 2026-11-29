@@ -1,28 +1,34 @@
-//! The beacon node's host for the SEACAST GossipSub binding. A worker owns the
+//! The beacon node's host for the SEACAST Waggle binding. A worker owns the
 //! state machine and codecs for both object types at each subscribed digest.
+pub(super) mod behaviour;
 mod ranking;
 mod receipts;
 mod session;
+mod streams;
 pub(super) use receipts::{Receipts, Whole};
 
-use super::{Gossipsub, PubsubMessage};
+use super::PubsubMessage;
 use crate::{
     GossipTopic, NetworkConfig, TopicHash,
     types::{GossipEncoding, GossipKind},
 };
+use behaviour::Control;
+use futures::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use libp2p::{
     PeerId,
-    gossipsub::{IdentTopic, MessageId, RoutedOutput, RoutedRpc},
+    gossipsub::{IdentTopic, MessageId},
 };
 use seacast_codec::MAX_PLAIN_BODY;
 use seacast_gossipsub::Layout;
 use ssz::Encode;
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, mpsc},
+    sync::Arc,
     time::Duration,
 };
+use streams::Endpoint;
 use tokio::sync::mpsc as tokio_mpsc;
+use tokio::sync::{Semaphore, watch};
 use types::{EthSpec, ForkContext, SignedAggregateAndProof};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -49,6 +55,13 @@ impl Kind {
         }
     }
 
+    pub(super) fn from_segment(topic: &GossipKind) -> Option<Self> {
+        match topic {
+            GossipKind::ExecutionPayloadSegment => Some(Self::Payload),
+            GossipKind::BeaconAggregateAndProofSegment => Some(Self::Aggregate),
+            _ => None,
+        }
+    }
     fn segment(self) -> GossipKind {
         match self {
             Self::Payload => GossipKind::ExecutionPayloadSegment,
@@ -177,7 +190,7 @@ fn object_context<E: EthSpec>(msg: &PubsubMessage<E>) -> Option<(Kind, Vec<u8>)>
     }
 }
 
-type Peers = [Vec<(PeerId, bool)>; 2];
+type Peers = HashMap<PeerId, [Option<Arc<Endpoint>>; 2]>;
 struct Publication {
     kind: Kind,
     ssz: Arc<[u8]>,
@@ -186,33 +199,14 @@ struct Publication {
     requested: Option<pq_measurement::Point>,
 }
 enum Command {
-    Peers(Peers),
-    Receive(PeerId, RoutedRpc),
+    Receive(Arc<Endpoint>, bool, bool, Vec<u8>),
+    Leave(Arc<Endpoint>),
+    Reset(Arc<Endpoint>),
+    Invalid(Arc<Endpoint>),
     Publish(Publication),
-}
-/// The chunks of a batch the gossip layer refused: their peers are not told
-/// their groups' claims.
-pub(super) struct Refused {
-    pub(super) peer: PeerId,
-    pub(super) groups: Vec<seacast_core::GroupId>,
 }
 
 pub(super) enum Action<E: EthSpec> {
-    Write {
-        peer: PeerId,
-        topic: TopicHash,
-        item: RoutedOutput,
-        reply: mpsc::SyncSender<bool>,
-    },
-    /// Writes to one peer, in order, in one pass. Nothing waits on it: the
-    /// chunks refused, if any, come back on `refused`.
-    WriteBatch {
-        peer: PeerId,
-        items: Vec<(TopicHash, RoutedOutput)>,
-        /// The item index and group of each chunk among `items`.
-        chunks: Vec<(usize, seacast_core::GroupId)>,
-        refused: mpsc::Sender<Refused>,
-    },
     Deliver {
         msg: PubsubMessage<E>,
         source: PeerId,
@@ -227,11 +221,36 @@ pub(super) enum Action<E: EthSpec> {
     Penalize(PeerId),
 }
 
+struct Worker {
+    commands: tokio_mpsc::Sender<Command>,
+    peers: watch::Sender<Peers>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        for endpoint in self.peers.borrow().values().flatten().flatten() {
+            endpoint.close();
+        }
+    }
+}
+
+type Subscription = (
+    PeerId,
+    Arc<Semaphore>,
+    libp2p::Stream,
+    Option<streams::Topic>,
+);
+
 pub(super) struct Router<E: EthSpec> {
     // Only forks to which the node is actively subscribed have workers.
     pub(super) receipts: Receipts<E>,
-    workers: HashMap<[u8; 4], (mpsc::SyncSender<Command>, Option<Peers>)>,
-    subscribed: HashSet<([u8; 4], Kind)>,
+    workers: HashMap<[u8; 4], Worker>,
+    connected: HashMap<PeerId, Arc<Semaphore>>,
+    control: Control,
+    handshakes: FuturesUnordered<BoxFuture<'static, Subscription>>,
+    streams: streams::StreamTasks,
+    traffic: Option<Arc<pq_measurement::traffic::Collector>>,
+    pub(super) subscribed: HashSet<([u8; 4], Kind)>,
     output: tokio_mpsc::Sender<Action<E>>,
     input: tokio_mpsc::Receiver<Action<E>>,
     genesis: u64,
@@ -249,14 +268,18 @@ impl<E: EthSpec> Router<E> {
         genesis: u64,
         slot_duration: Duration,
         max_body: usize,
-    ) -> Option<Self> {
-        if !config.use_segmented_aggregates() && !config.use_segmented_payloads() {
-            return None;
-        }
+        control: Control,
+        traffic: Option<Arc<pq_measurement::traffic::Collector>>,
+    ) -> Self {
         let (output, input) = tokio_mpsc::channel(64);
         let mut refresh = tokio::time::interval(Duration::from_millis(100));
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        Some(Self {
+        Self {
+            connected: HashMap::new(),
+            control,
+            traffic,
+            handshakes: FuturesUnordered::new(),
+            streams: streams::StreamTasks::new(),
             receipts: Receipts::new(slot_duration),
             workers: HashMap::new(),
             subscribed: HashSet::new(),
@@ -268,96 +291,169 @@ impl<E: EthSpec> Router<E> {
             config,
             forks,
             refresh,
+        }
+    }
+
+    pub(super) fn subscribe(&mut self, digest: [u8; 4], kind: Kind) -> bool {
+        let fork = self.forks.get_fork_from_context_bytes(digest);
+        if !kind.enabled(&self.config)
+            || !fork.is_some_and(|fork| match kind {
+                Kind::Payload => fork.gloas_enabled(),
+                Kind::Aggregate => *fork == types::ForkName::Pq,
+            })
+        {
+            return false;
+        }
+        if self.subscribed.contains(&(digest, kind)) {
+            return true;
+        }
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.workers.entry(digest) {
+            let (tx, rx) = tokio_mpsc::channel(64);
+            let (peers, snapshots) = watch::channel(Peers::new());
+            let (output, forks) = (self.output.clone(), self.forks.clone());
+            let (genesis, duration, limit) = (self.genesis, self.slot_duration, self.max_body);
+            let uplink = self.config.seacast_uplink_mbps.unwrap_or(50);
+            let runtime = tokio::runtime::Handle::current();
+            if let Err(error) = std::thread::Builder::new()
+                .name("seacast".into())
+                .stack_size(16 * 1024 * 1024)
+                .spawn(move || {
+                    session::Session::<E>::new(
+                        digest,
+                        genesis,
+                        duration,
+                        limit,
+                        uplink,
+                        forks.spec.message_domain_valid_snappy,
+                    )
+                    .run(rx, snapshots, runtime, output, forks)
+                })
+            {
+                tracing::error!(%error, "Could not start Waggle worker");
+                return false;
+            }
+            slot.insert(Worker {
+                commands: tx,
+                peers,
+            });
+        }
+        self.subscribed.insert((digest, kind));
+        for peer in self.connected.keys() {
+            self.open(*peer, digest, kind);
+        }
+        true
+    }
+
+    fn traffic_for(&self, digest: [u8; 4], kind: Kind) -> Option<super::pq_traffic::WaggleTraffic> {
+        let collector = self.traffic.as_ref()?;
+        (kind == Kind::Aggregate)
+            .then(|| super::pq_traffic::WaggleTraffic::new(collector.clone(), kind.topic(digest)))
+    }
+
+    fn open(&self, peer: PeerId, digest: [u8; 4], kind: Kind) {
+        if let Some(worker) = self.workers.get(&digest) {
+            let ep = Endpoint::open(
+                peer,
+                kind,
+                digest,
+                &self.control,
+                &worker.commands,
+                self.traffic_for(digest, kind),
+                &self.streams,
+            );
+            worker
+                .peers
+                .send_modify(|peers| peers.entry(peer).or_default()[kind.index()] = Some(ep));
+        }
+    }
+
+    pub(super) fn retain_digests(&mut self, keep: &[[u8; 4]]) {
+        self.subscribed.retain(|(digest, _)| keep.contains(digest));
+        self.workers.retain(|digest, _| keep.contains(digest));
+    }
+    pub(super) fn unsubscribe(&mut self, digest: [u8; 4], kind: Kind) -> bool {
+        if !self.subscribed.remove(&(digest, kind)) {
+            return false;
+        }
+        if !self.subscribed.iter().any(|(d, _)| *d == digest) {
+            self.workers.remove(&digest);
+        } else if let Some(w) = self.workers.get(&digest) {
+            w.peers.send_modify(|peers| {
+                for lanes in peers.values_mut() {
+                    if let Some(ep) = lanes[kind.index()].take() {
+                        ep.close()
+                    }
+                }
+            });
+        }
+        true
+    }
+    pub(super) fn connected(&mut self, peer: PeerId) {
+        if self.connected.contains_key(&peer) {
+            return;
+        }
+        // Two lanes for each of two kinds across overlapping forks.
+        self.connected.insert(peer, Arc::new(Semaphore::new(8)));
+        for &(digest, kind) in &self.subscribed {
+            self.open(peer, digest, kind);
+        }
+    }
+    pub(super) fn disconnected(&mut self, peer: PeerId) {
+        self.connected.remove(&peer);
+        for worker in self.workers.values() {
+            worker.peers.send_modify(|peers| {
+                if let Some(lanes) = peers.remove(&peer) {
+                    for ep in lanes.into_iter().flatten() {
+                        ep.close();
+                    }
+                }
+            });
+        }
+    }
+    pub(super) fn joined(&self, peer: PeerId, digest: [u8; 4], kind: Kind) -> bool {
+        self.workers.get(&digest).is_some_and(|w| {
+            w.peers
+                .borrow()
+                .get(&peer)
+                .and_then(|eps| eps[kind.index()].as_ref())
+                .is_some_and(|ep| ep.is_joined())
         })
     }
 
-    pub(super) fn update(&mut self, gs: &Gossipsub) {
-        self.subscribed.clear();
-        let mut snapshots = HashMap::<[u8; 4], Peers>::new();
-        for t in gs.topics() {
-            let Ok(decoded) = GossipTopic::decode(t.as_str()) else {
-                continue;
-            };
-            let kind = match decoded.kind() {
-                GossipKind::ExecutionPayloadSegment => Kind::Payload,
-                GossipKind::BeaconAggregateAndProofSegment => Kind::Aggregate,
-                _ => continue,
-            };
-            self.subscribed.insert((decoded.fork_digest, kind));
-            snapshots.entry(decoded.fork_digest).or_default()[kind.index()] =
-                gs.routed_peers(t).collect();
-        }
-        self.workers
-            .retain(|digest, _| snapshots.contains_key(digest));
-        for (digest, peers) in snapshots {
-            if !self.workers.contains_key(&digest) {
-                let (tx, rx) = mpsc::sync_channel(64);
-                let (output, forks) = (self.output.clone(), self.forks.clone());
-                let (genesis, slot, max_body) = (self.genesis, self.slot_duration, self.max_body);
-                let uplink = self.config.seacast_uplink_mbps.unwrap_or(50);
-                if let Err(e) = std::thread::Builder::new()
-                    .stack_size(16 * 1024 * 1024)
-                    .name("seacast".into())
-                    .spawn(move || {
-                        session::Session::<E>::new(
-                            digest,
-                            genesis,
-                            slot,
-                            max_body,
-                            uplink,
-                            forks.spec.message_domain_valid_snappy,
-                        )
-                        .run(rx, output, forks);
-                    })
-                {
-                    tracing::error!(%e, "Unable to start SEACAST worker");
-                    continue;
-                }
-                self.workers.insert(digest, (tx, None));
+    pub(super) fn incoming_stream(&mut self, peer: PeerId, mut stream: libp2p::Stream) {
+        let Some(connection) = self.connected.get(&peer).cloned() else {
+            return;
+        };
+        let Ok(permit) = connection.clone().try_acquire_owned() else {
+            return;
+        };
+        self.handshakes.push(
+            async move {
+                let _permit = permit;
+                let topic = streams::subscription(&mut stream).await;
+                (peer, connection, stream, topic)
             }
-            if let Some((worker, last)) = self.workers.get_mut(&digest)
-                && last.as_ref() != Some(&peers)
-            {
-                match worker.try_send(Command::Peers(peers.clone())) {
-                    Ok(()) => *last = Some(peers),
-                    Err(mpsc::TrySendError::Full(_)) => {}
-                    Err(mpsc::TrySendError::Disconnected(_)) => {
-                        self.workers.remove(&digest);
-                    }
-                }
-            }
-        }
+            .boxed(),
+        );
     }
 
-    pub(super) fn receive(&self, peer: PeerId, rpc: RoutedRpc) {
-        let mut frames = HashMap::new();
-        for m in rpc.messages {
-            if let Ok(topic) = GossipTopic::decode(m.topic.as_str()) {
-                frames
-                    .entry(topic.fork_digest)
-                    .or_insert_with(RoutedRpc::default)
-                    .messages
-                    .push(m);
-            }
+    fn accept(&self, (peer, connection, stream, topic): Subscription) {
+        let Some(topic) = topic else { return };
+        if !self
+            .connected
+            .get(&peer)
+            .is_some_and(|current| Arc::ptr_eq(current, &connection))
+        {
+            return;
         }
-        for (t, ids) in rpc.ihave {
-            if let Ok(topic) = GossipTopic::decode(t.as_str()) {
-                frames
-                    .entry(topic.fork_digest)
-                    .or_default()
-                    .ihave
-                    .push((t, ids));
-            }
-        }
-        for (digest, (worker, _)) in &self.workers {
-            let received = frames.remove(digest);
-            if received.is_none() && rpc.iwant.is_empty() && rpc.idontwant.is_empty() {
-                continue;
-            }
-            let mut frame = received.unwrap_or_default();
-            frame.iwant.clone_from(&rpc.iwant);
-            frame.idontwant.clone_from(&rpc.idontwant);
-            let _ = worker.try_send(Command::Receive(peer, frame));
+        if let Some(w) = self.workers.get(&topic.digest)
+            && let Some(ep) = w
+                .peers
+                .borrow()
+                .get(&peer)
+                .and_then(|eps| eps[topic.kind.index()].as_ref())
+        {
+            ep.read::<E>(stream, topic, w.commands.clone(), &self.streams);
         }
     }
 
@@ -397,13 +493,14 @@ impl<E: EthSpec> Router<E> {
             return whole_gossip == WholeGossip::Disabled;
         };
 
-        let Some((worker, _)) = self.workers.get(&digest) else {
+        let Some(worker) = self.workers.get(&digest) else {
             failed();
             return whole_gossip == WholeGossip::Disabled;
         };
         let accepted = !bytes.is_empty()
             && bytes.len() <= self.max_body.min(MAX_PLAIN_BODY)
             && worker
+                .commands
                 .try_send(Command::Publish(Publication {
                     kind,
                     ssz: Arc::from(bytes),
@@ -428,8 +525,12 @@ pub(super) async fn poll<E: EthSpec>(router: &mut Option<Router<E>>) -> Wake<E> 
     let Some(router) = router else {
         return std::future::pending().await;
     };
-    tokio::select! {
-        _ = router.refresh.tick() => Wake::Refresh,
-        Some(action) = router.input.recv() => Wake::Action(action),
+    loop {
+        tokio::select! {
+            Some(()) = router.streams.next(), if !router.streams.is_empty() => {},
+            Some(result) = router.handshakes.next(), if !router.handshakes.is_empty() => router.accept(result),
+            _ = router.refresh.tick() => return Wake::Refresh,
+            Some(action) = router.input.recv() => return Wake::Action(action),
+        }
     }
 }

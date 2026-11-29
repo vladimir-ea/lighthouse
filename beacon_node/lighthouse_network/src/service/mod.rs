@@ -179,6 +179,8 @@ where
     pub upnp: Toggle<Upnp>,
     /// The routing pub-sub mechanism for eth2.
     pub gossipsub: Gossipsub,
+    /// Transports SEACAST segments on subscribed fork digests.
+    pub waggle: Toggle<seacast::behaviour::Behaviour>,
 }
 
 /// Builds the network behaviour that manages the core protocols of eth2.
@@ -304,18 +306,28 @@ impl<E: EthSpec> Network<E> {
         {
             return Err("SEACAST requires a positive uplink in Mbps".into());
         }
-        let seacast = seacast::Router::new(
-            config.clone(),
-            ctx.fork_context.clone(),
-            ctx.genesis_time,
-            ctx.chain_spec.get_slot_duration(),
-            ctx.chain_spec.max_payload_size as usize,
-        );
         let pq_traffic = pq_traffic::PqTraffic::new(
             &ctx.chain_spec,
             &ctx.fork_context,
             config.use_segmented_aggregates(),
         )?;
+
+        let (waggle, seacast) =
+            if config.use_segmented_payloads() || config.use_segmented_aggregates() {
+                let (transport, control) = seacast::behaviour::Behaviour::new();
+                let router = seacast::Router::new(
+                    config.clone(),
+                    ctx.fork_context.clone(),
+                    ctx.genesis_time,
+                    ctx.chain_spec.get_slot_duration(),
+                    ctx.chain_spec.max_payload_size as usize,
+                    control,
+                    pq_traffic.as_ref().map(|t| t.collector.clone()),
+                );
+                (Some(transport), Some(router))
+            } else {
+                (None, None)
+            };
 
         let (gossipsub, update_gossipsub_scores) = {
             let thresholds = lighthouse_gossip_thresholds();
@@ -356,6 +368,7 @@ impl<E: EthSpec> Network<E> {
                     let fork = ctx.chain_spec.fork_name_at_epoch(epoch);
                     all_topics_at_fork::<E>(fork, &ctx.chain_spec)
                         .into_iter()
+                        .filter(|kind| SeacastKind::from_segment(kind).is_none())
                         .map(|topic| GossipTopic::new(topic, GossipEncoding::default(), digest))
                         .collect::<Vec<_>>()
                 })
@@ -392,20 +405,6 @@ impl<E: EthSpec> Network<E> {
             )
             .map_err(|e| format!("Could not construct gossipsub: {:?}", e))?;
 
-            if seacast.is_some() {
-                let routed = all_topics_for_digests
-                    .iter()
-                    .flatten()
-                    .filter(|topic| match topic.kind() {
-                        GossipKind::ExecutionPayloadSegment => config.use_segmented_payloads(),
-                        GossipKind::BeaconAggregateAndProofSegment => {
-                            config.use_segmented_aggregates()
-                        }
-                        _ => false,
-                    })
-                    .map(|topic| Topic::from(topic.clone()).hash());
-                gossipsub.set_routed_topics(routed, seacast_gossipsub::is_seacast)?;
-            }
             if let Some(traffic) = &pq_traffic {
                 gossipsub = gossipsub.with_payload_observer(traffic.observer());
             }
@@ -524,6 +523,7 @@ impl<E: EthSpec> Network<E> {
         );
         let behaviour = {
             Behaviour {
+                waggle: Toggle::from(waggle),
                 gossipsub,
                 eth2_rpc,
                 discovery,
@@ -808,6 +808,9 @@ impl<E: EthSpec> Network<E> {
 
     /// Unsubscribe from all topics whose fork digest is not in `except`.
     pub fn unsubscribe_from_fork_topics_except(&mut self, except: &[[u8; 4]]) {
+        if let Some(router) = &mut self.seacast {
+            router.retain_digests(except);
+        }
         let subscriptions = self.network_globals.gossipsub_subscriptions.read().clone();
         for topic in subscriptions
             .iter()
@@ -865,6 +868,12 @@ impl<E: EthSpec> Network<E> {
     ///
     /// Returns `true` if the subscription was successful and `false` otherwise.
     pub fn subscribe(&mut self, topic: GossipTopic) -> bool {
+        if let Some(kind) = SeacastKind::from_segment(topic.kind()) {
+            return self
+                .seacast
+                .as_mut()
+                .is_some_and(|r| r.subscribe(topic.fork_digest, kind));
+        }
         if self.network_globals.config.seacast_only && topic.kind().is_whole_payload_or_aggregate()
         {
             return false;
@@ -883,10 +892,6 @@ impl<E: EthSpec> Network<E> {
             .write()
             .insert(topic.clone());
 
-        let routed = matches!(
-            topic.kind(),
-            GossipKind::ExecutionPayloadSegment | GossipKind::BeaconAggregateAndProofSegment
-        );
         let topic: Topic = topic.into();
 
         match self.gossipsub_mut().subscribe(&topic) {
@@ -895,17 +900,20 @@ impl<E: EthSpec> Network<E> {
                 false
             }
             Ok(_) => {
-                if routed && let Some(router) = &mut self.seacast {
-                    router.update(&self.swarm.behaviour().gossipsub);
-                }
                 debug!(%topic, "Subscribed to topic");
                 true
             }
         }
     }
 
-    /// Unsubscribe from a gossipsub topic.
+    /// Unsubscribe from a consensus topic on its transport.
     pub fn unsubscribe(&mut self, topic: GossipTopic) -> bool {
+        if let Some(kind) = SeacastKind::from_segment(topic.kind()) {
+            return self
+                .seacast
+                .as_mut()
+                .is_some_and(|r| r.unsubscribe(topic.fork_digest, kind));
+        }
         // update the network globals
         self.network_globals
             .gossipsub_subscriptions
@@ -919,20 +927,30 @@ impl<E: EthSpec> Network<E> {
         self.gossipsub_mut().unsubscribe(&libp2p_topic)
     }
 
-    /// Publishes a list of messages on the pubsub (gossipsub) behaviour, choosing the encoding.
-    pub fn publish(&mut self, messages: Vec<PubsubMessage<E>>) {
-        if let Some(router) = &mut self.seacast
-            && messages.iter().any(|m| {
-                matches!(
-                    m,
-                    PubsubMessage::ExecutionPayload(_)
-                        | PubsubMessage::ExecutionPayloadPq(_)
-                        | PubsubMessage::AggregateAndProofAttestation(_)
-                )
-            })
-        {
-            router.update(&self.swarm.behaviour().gossipsub);
+    /// Whether the node participates in the specified topic on its transport.
+    pub fn is_subscribed(&self, topic: &GossipTopic) -> bool {
+        if let Some(kind) = SeacastKind::from_segment(topic.kind()) {
+            return self
+                .seacast
+                .as_ref()
+                .is_some_and(|r| r.subscribed.contains(&(topic.fork_digest, kind)));
         }
+        self.network_globals
+            .gossipsub_subscriptions
+            .read()
+            .contains(topic)
+    }
+    /// Whether SEACAST has exchanged JOINs with this peer for the segment topic.
+    pub fn waggle_peer_joined(&self, peer: PeerId, topic: &GossipTopic) -> bool {
+        SeacastKind::from_segment(topic.kind()).is_some_and(|kind| {
+            self.seacast
+                .as_ref()
+                .is_some_and(|r| r.joined(peer, topic.fork_digest, kind))
+        })
+    }
+
+    /// Publish each message using its configured transport and encoding.
+    pub fn publish(&mut self, messages: Vec<PubsubMessage<E>>) {
         for message in messages {
             for topic in message.topics(GossipEncoding::default(), self.enr_fork_id.fork_digest) {
                 let message_data = message.encode(GossipEncoding::default());
@@ -1625,24 +1643,7 @@ impl<E: EthSpec> Network<E> {
 
     /// Handle a gossipsub event.
     fn inject_gs_event(&mut self, event: Event) -> Option<NetworkEvent<E>> {
-        if let Event::Subscribed { topic, .. } | Event::Unsubscribed { topic, .. } = &event
-            && let Some(router) = &mut self.seacast
-            && GossipTopic::decode(topic.as_str()).is_ok_and(|t| {
-                matches!(
-                    t.kind(),
-                    GossipKind::ExecutionPayloadSegment
-                        | GossipKind::BeaconAggregateAndProofSegment
-                )
-            })
-        {
-            router.update(&self.swarm.behaviour().gossipsub);
-        }
         match event {
-            Event::Routed { peer, rpc } => {
-                if let Some(router) = &self.seacast {
-                    router.receive(peer, rpc);
-                }
-            }
             Event::Message {
                 propagation_source,
                 message_id: id,
@@ -2438,25 +2439,13 @@ impl<E: EthSpec> Network<E> {
                 },
                 wake = seacast::poll(&mut self.seacast) => match wake {
                     seacast::Wake::Refresh => {
-                        if let Some(router) = &mut self.seacast {
-                            router.update(&self.swarm.behaviour().gossipsub);
-                            if let Some(event) = router.receipts.expire() { return event }
+                        if let Some(event) = self.seacast.as_mut().and_then(|r| r.receipts.expire()) {
+                            return event;
                         }
                     }
                     seacast::Wake::Action(action) => match action {
-                        seacast::Action::Write { peer, topic, item, reply } => {
-                            let _ = reply.try_send(self.gossipsub_mut().send_routed(peer, &topic, item).is_ok());
-                        }
-                        seacast::Action::WriteBatch { peer, items, chunks, refused } => {
-                            let gossipsub = self.gossipsub_mut();
-                            let accepted: Vec<bool> = items.into_iter().map(|(topic, item)| gossipsub.send_routed(peer, &topic, item).is_ok()).collect();
-                            let groups: Vec<_> = chunks.into_iter().filter(|&(at, _)| !accepted[at]).map(|(_, group)| group).collect();
-                            if !groups.is_empty() {
-                                let _ = refused.send(seacast::Refused { peer, groups });
-                            }
-                        }
                         seacast::Action::Fallback { topic, bytes } => self.publish_whole(topic, bytes),
-                        seacast::Action::Penalize(peer) => self.report_peer(&peer, PeerAction::HighToleranceError, ReportSource::Gossipsub, "invalid_seacast_entry"),
+                        seacast::Action::Penalize(peer) => self.report_peer(&peer, PeerAction::HighToleranceError, ReportSource::Waggle, "invalid_seacast_entry"),
                         seacast::Action::Deliver { msg, source, topic, id, bytes } => {
                             if !self.seacast.as_mut().is_some_and(|r| r.receipts.reconstructed(&id)) { continue }
                             let decoded_bytes = bytes.len();
@@ -2507,6 +2496,12 @@ impl<E: EthSpec> Network<E> {
         match event {
             SwarmEvent::Behaviour(behaviour_event) => match behaviour_event {
                 // Handle sub-behaviour events.
+                BehaviourEvent::Waggle((peer, stream)) => {
+                    if let Some(router) = &mut self.seacast {
+                        router.incoming_stream(peer, stream);
+                    }
+                    None
+                }
                 BehaviourEvent::Gossipsub(ge) => self.inject_gs_event(ge),
                 BehaviourEvent::Eth2Rpc(re) => self.inject_rpc_event(re),
                 // Inform the peer manager about discovered peers.
@@ -2524,7 +2519,22 @@ impl<E: EthSpec> Network<E> {
                     None
                 }
             },
-            SwarmEvent::ConnectionEstablished { .. } => None,
+            SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                if let Some(r) = &mut self.seacast {
+                    r.connected(peer_id);
+                }
+                None
+            }
+            SwarmEvent::ConnectionClosed {
+                peer_id,
+                num_established: 0,
+                ..
+            } => {
+                if let Some(r) = &mut self.seacast {
+                    r.disconnected(peer_id);
+                }
+                None
+            }
             SwarmEvent::ConnectionClosed { .. } => None,
             SwarmEvent::IncomingConnection {
                 local_addr,

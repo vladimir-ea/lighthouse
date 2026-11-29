@@ -18,11 +18,11 @@ An open-source Ethereum consensus client, written in Rust and maintained by Sigm
 
 ## SEACAST on pq-devnet-1
 
-This branch can exchange signed execution payload envelopes from Gloas onward and
-signed PQ aggregates as SEACAST chunks. Both features are opt-in. Build with the
-patched `seacast-gossip` checkout of rust-libp2p at `../rust-libp2p`.
-Lighthouse uses its existing GossipSub connections and the `seacast-rs` codec and
-routing state machine.
+Lighthouse exchanges signed execution payload envelopes from Gloas onward and
+signed PQ aggregates as SEACAST chunks over Waggle (`/waggle/1.0`). Both are
+opt-in. Waggle uses the beacon node’s existing libp2p connections, with separate
+streams for chunks and control messages. Cargo pins the transport and codec
+dependencies. A peer must support Waggle for segmented delivery.
 
 Add these options to the beacon node command, substituting the node’s uplink in Mbps.
 

@@ -1,16 +1,14 @@
-//! Adapter between a fork's GossipSub subscriptions and the SEACAST state machine.
+//! Adapter between a fork's Waggle streams and the SEACAST state machine.
+use super::streams::WIRE;
 use super::*;
-use seacast_codec::{ArcBufferPool, Sha256, SnappyBlockCompressor, build_group, snappy};
+use seacast_codec::{ArcBufferPool, SnappyBlockCompressor, build_group, snappy};
 use seacast_core::{
     Ask, BoundedDeferredStore, Bytes32, ChunkMsg, DecodeJob, DispatchOutcome, GroupId, NodeConfig,
     NodeId, PeerId as Link, PenaltyReason, PreallocVec, RuntimeEnv, SeacastNode, Shape,
     SourceOffers, SplitMix64, TimerEvent, TypeCodec, TypeId, ValidationResult, Want,
 };
-use seacast_gossipsub::{
-    Inbound, MAX_HAVE_STRING, PayloadCatalog, PayloadCodec, PayloadHost, TopicCatalogs, attach,
-    chunk_id_on, holding_string, message_id_of, offer_string, read_holding, read_offer, read_want,
-    split_attached, topic_group, topic_join, want_strings,
-};
+use seacast_gossipsub::{PayloadCatalog, PayloadCodec, PayloadHost, TopicCatalogs};
+use seacast_waggle::{ControlMessage, FrameOut, Inbound, Message, write_entry};
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashSet, VecDeque},
@@ -103,8 +101,7 @@ impl RuntimeEnv<Body> for Env {
 
 struct Peer {
     id: PeerId,
-    // None is unsubscribed. Some(true) is in the mesh.
-    subscriptions: [Option<bool>; 2],
+    routes: [Option<Arc<Endpoint>>; 2],
 }
 
 pub(super) struct Session<E: EthSpec> {
@@ -116,7 +113,6 @@ pub(super) struct Session<E: EthSpec> {
     rng: SplitMix64,
     deferred: BoundedDeferredStore,
     peers: HashMap<Link, Peer>,
-    topics: [TopicHash; 2],
     digest: [u8; 4],
     message_domain: [u8; 4],
     genesis: u64,
@@ -125,9 +121,6 @@ pub(super) struct Session<E: EthSpec> {
     max_body: usize,
     max_peers: usize,
     heartbeat: f64,
-    /// Where the network service returns the chunks it refused.
-    refused_tx: mpsc::Sender<Refused>,
-    refused_rx: mpsc::Receiver<Refused>,
     _spec: PhantomData<E>,
 }
 impl<E: EthSpec> Session<E> {
@@ -163,7 +156,9 @@ impl<E: EthSpec> Session<E> {
                     ArcBufferPool,
                     topic.as_str().as_bytes(),
                 );
-                PayloadCatalog::of(object_type, host, codec, digest)
+                let mut catalog = PayloadCatalog::of(object_type, host, codec, digest);
+                catalog.params.host_relations = false;
+                catalog
             })
             .collect();
         let mut env = Env {
@@ -175,10 +170,7 @@ impl<E: EthSpec> Session<E> {
             penalties: HashSet::new(),
         };
         env.schedule_after(config.heartbeat, TimerEvent::Heartbeat);
-        let (refused_tx, refused_rx) = mpsc::channel();
         Self {
-            refused_tx,
-            refused_rx,
             ranking: Default::default(),
             deferred_writes: HashMap::new(),
             max_peers: config.capacities.max_peers,
@@ -189,7 +181,6 @@ impl<E: EthSpec> Session<E> {
             rng: SplitMix64::new(rand::random()),
             deferred: BoundedDeferredStore::default(),
             peers: HashMap::new(),
-            topics,
             digest,
             message_domain,
             genesis,
@@ -264,64 +255,45 @@ impl<E: EthSpec> Session<E> {
         }
     }
 
-    fn subscriptions(&mut self, peers: Peers) {
-        let mut wanted = HashMap::<PeerId, [Option<bool>; 2]>::new();
-        for (kind, peers) in KINDS.into_iter().zip(peers) {
-            for (peer, mesh) in peers {
-                wanted.entry(peer).or_default()[kind.index()] = Some(mesh);
-            }
-        }
-        // Keep the mesh first when more subscribers qualify than the node's peer table holds.
-        if wanted.len() > self.max_peers {
-            let present: HashSet<_> = self.peers.values().map(|p| p.id).collect();
-            let mut priority: Vec<_> = wanted
-                .iter()
-                .map(|(&peer, topics)| {
-                    (
-                        !topics.contains(&Some(true)),
-                        !present.contains(&peer),
-                        peer,
-                    )
+    fn subscriptions(&mut self, routes: &Peers) {
+        self.peers.retain(|link, peer| {
+            // A disconnect followed by a reconnect can be coalesced into one snapshot.
+            if routes.get(&peer.id).is_some_and(|current| {
+                peer.routes.iter().zip(current).any(|(old, new)| {
+                    old.as_ref()
+                        .zip(new.as_ref())
+                        .is_some_and(|(old, new)| Arc::ptr_eq(old, new))
                 })
-                .collect();
-            priority.sort_unstable();
-            for (_, _, peer) in priority.into_iter().skip(self.max_peers) {
-                wanted.remove(&peer);
-            }
-        }
-        self.peers.retain(|id, peer| {
-            if wanted.contains_key(&peer.id) {
+            }) {
                 return true;
             }
-            for writes in self.deferred_writes.values_mut() {
-                writes.retain(|(recipient, _)| *recipient != peer.id);
-            }
             self.node
-                .disconnect_peer(*id, &mut self.env, &mut self.deferred);
+                .disconnect_peer(*link, &mut self.env, &mut self.deferred);
             for of in &mut self.catalog.types {
-                of.host.ids.remove(id);
-                for group in of.host.groups.values_mut() {
-                    group.told.remove(&peer.id);
+                of.host.ids.remove(link);
+                for g in of.host.groups.values_mut() {
+                    g.told.remove(&peer.id);
                 }
+            }
+            for pending in self.deferred_writes.values_mut() {
+                pending.retain(|(id, _)| *id != peer.id);
             }
             false
         });
-        for (peer, subscriptions) in wanted {
-            let link = self
+        for (&id, lanes) in routes {
+            let link = match self
                 .peers
                 .iter()
-                .find_map(|(id, p)| (p.id == peer).then_some(*id));
-            let link = match link {
+                .find_map(|(&link, p)| (p.id == id).then_some(link))
+            {
                 Some(link) => link,
                 None => {
                     let Some(link) =
-                        (0..self.max_peers as Link).find(|i| !self.peers.contains_key(i))
+                        (0..self.max_peers as Link).find(|link| !self.peers.contains_key(link))
                     else {
                         continue;
                     };
-                    let mut hash = Sha256::new();
-                    hash.update(&peer.to_bytes());
-                    let node_id = hash.finalize();
+                    let node_id = seacast_codec::sha256(&id.to_bytes());
                     for of in &mut self.catalog.types {
                         of.host.ids.insert(link, node_id);
                     }
@@ -330,42 +302,38 @@ impl<E: EthSpec> Session<E> {
                     self.peers.insert(
                         link,
                         Peer {
-                            id: peer,
-                            subscriptions: [None; 2],
+                            id,
+                            routes: Default::default(),
                         },
                     );
                     link
                 }
             };
-            let Some(record) = self.peers.get_mut(&link) else {
-                continue;
-            };
-            for (i, &new) in subscriptions.iter().enumerate() {
-                let old = record.subscriptions[i];
-                let t = TypeId(i as u8);
-                if old.is_none() && new.is_some() {
-                    self.node.on_join(
-                        link,
-                        topic_join(t, self.digest),
-                        &mut self.env,
-                        &self.catalog,
-                    );
+            if let Some(peer) = self.peers.get_mut(&link) {
+                for kind in KINDS {
+                    let idx = kind.index();
+                    if let Some(old) = &peer.routes[idx]
+                        && !lanes[idx].as_ref().is_some_and(|new| Arc::ptr_eq(old, new))
+                    {
+                        self.node.on_leave(link, TypeId(kind as u8));
+                        for g in self.catalog.types[idx].host.groups.values_mut() {
+                            g.told.remove(&id);
+                        }
+                    }
                 }
-                if new == Some(true) && (old != new || !self.node.is_linked(link, t)) {
-                    self.node
-                        .relation_added(link, t, 0, 0, &mut self.env, &self.catalog);
-                }
-                if old == Some(true) && new != old {
-                    self.node.relation_removed(link, t, 0, 0);
-                }
-                if new.is_none() && old.is_some() {
-                    self.node.on_leave(link, t);
-                }
+                peer.routes.clone_from(lanes);
             }
-            record.subscriptions = subscriptions;
         }
     }
 
+    fn link(&self, ep: &Arc<Endpoint>) -> Option<Link> {
+        self.peers.iter().find_map(|(&link, p)| {
+            p.routes[ep.kind.index()]
+                .as_ref()
+                .is_some_and(|route| Arc::ptr_eq(route, ep))
+                .then_some(link)
+        })
+    }
     /// Logs each index of `want` that the asker's own holding names: on record
     /// from an earlier RPC (`before`), or in this RPC (`same`), whose holdings
     /// the core applies before its asks. Either is penalised by the core.
@@ -407,29 +375,27 @@ impl<E: EthSpec> Session<E> {
         &mut self,
         kind: Kind,
         peer: PeerId,
+        expected: GroupId,
+        claim: &[u8],
         wire: &[u8],
     ) -> Result<Option<Chunk>, &'static str> {
         let layout = kind.layout();
-        let max_size = layout.max_frame()
-            + if kind == Kind::Aggregate {
-                2 + claim_len::<E>()
-            } else {
-                0
-            };
-        if wire.len() > snap::raw::max_compress_len(max_size) {
-            return Err("wire length");
+        if (!claim.is_empty()
+            && (kind != Kind::Aggregate
+                || claim.len() != claim_len::<E>()
+                || claim.first() != Some(&1)))
+            || wire.len() > snap::raw::max_compress_len(layout.max_frame())
+        {
+            return Err("wire length or attachment");
         }
-        let bytes = snappy::decompress(wire, max_size).ok_or("snappy")?;
-        let (claim, frame) = match layout {
-            Layout::Payload => (&[][..], bytes.as_slice()),
-            Layout::Attached => split_attached(&bytes).ok_or("attachment")?,
-        };
+        let bytes = snappy::decompress(wire, layout.max_frame()).ok_or("snappy")?;
+        let frame = bytes.as_slice();
         let of = &mut self.catalog.types[kind.index()];
         let chunk = of
             .codec
             .read_frame(Arc::from(frame), wire.len() as u32)
             .ok_or("frame")?;
-        if !of.codec.check(&chunk) {
+        if chunk.group != expected || !of.codec.check(&chunk) {
             return Err("check");
         }
         if PayloadCodec::check_proof(&of.codec, &chunk) != ValidationResult::Accept {
@@ -509,28 +475,11 @@ impl<E: EthSpec> Session<E> {
         Ok(Some(chunk))
     }
 
-    fn known(&self, peer: Link, key: Bytes32) -> Option<GroupId> {
-        let subscriptions = &self.peers.get(&peer)?.subscriptions;
-        KINDS.into_iter().find_map(|kind| {
-            let group = topic_group(TypeId(kind as u8), key);
-            (subscriptions[kind.index()].is_some()
-                && self.catalog.types[kind.index()]
-                    .host
-                    .groups
-                    .contains_key(&group))
-            .then_some(group)
-        })
-    }
-
-    fn receive(&mut self, peer: PeerId, rpc: RoutedRpc) {
-        let Some((link, subscriptions)) = self
-            .peers
-            .iter()
-            .find_map(|(&id, p)| (p.id == peer).then_some((id, p.subscriptions)))
-        else {
-            return;
-        };
-        let mut frame = Inbound::new();
+    fn receive(&mut self, ep: &Arc<Endpoint>, control: bool, first: bool, bytes: &[u8]) {
+        let Some(link) = self.link(ep) else { return };
+        let msg = streams::pieces(bytes).and_then(|p| seacast_waggle::decode(p, &WIRE).ok());
+        let mut inbound = Inbound::new();
+        let mut admitted = None;
         macro_rules! sink {
             () => {
                 |rpc, offered| {
@@ -546,80 +495,75 @@ impl<E: EthSpec> Session<E> {
                 }
             };
         }
-        for message in rpc.messages {
-            let Some(kind) = KINDS.into_iter().find(|k| {
-                self.topics[k.index()] == message.topic && subscriptions[k.index()].is_some()
-            }) else {
-                continue;
-            };
-            match self.read_chunk(kind, peer, &message.data) {
-                Ok(Some(chunk)) => frame.chunk(chunk, &mut sink!()),
-                Ok(None) => {}
-                Err(step) => {
-                    tracing::warn!(%peer, ?kind, step, len = message.data.len(), "Invalid SEACAST chunk");
-                    self.env.penalties.insert(link);
-                }
-            }
-        }
-        for (topic, ids) in rpc.ihave {
-            let Some(kind) = KINDS
-                .into_iter()
-                .find(|k| self.topics[k.index()] == topic && subscriptions[k.index()].is_some())
-            else {
-                continue;
-            };
-            for id in ids {
-                if let Some(mut offer) = read_offer(&id.0) {
-                    offer.group.type_id = TypeId(kind as u8);
-                    frame.offer(offer, &mut sink!());
-                }
-            }
-        }
-        for id in rpc.iwant {
-            let hops = self.catalog.types[0].params.route_hops;
-            if let Some(mut want) = read_want(&id.0, hops)
-                && let Some(group) = self.known(link, want.group.key)
-            {
-                want.group = group;
-                if !want.probe {
-                    let in_rpc = |g: &GroupId, i: u32| {
-                        rpc.idontwant
-                            .iter()
-                            .filter_map(|id| read_holding(&id.0))
-                            .any(|h| h.group.key == g.key && h.bits.has(i))
-                    };
-                    self.log_claimed_asks(peer, link, &want, in_rpc);
-                }
-                frame.want(want, &mut sink!());
-            }
-        }
-        let mut unwanted = Vec::new();
-        for id in rpc.idontwant {
-            if let Some(mut holding) = read_holding(&id.0) {
-                if let Some(group) = self.known(link, holding.group.key) {
-                    holding.group = group;
-                    if let Some(g) = self.catalog.types[group.type_id.0 as usize]
-                        .host
-                        .groups
-                        .get_mut(&group)
-                    {
-                        g.told.insert(peer);
+        match msg {
+            Some(Message::Skipped) => return,
+            Some(Message::Chunk {
+                group,
+                attachment,
+                body,
+            }) if !control && group.type_id.0 as usize == ep.kind.index() => {
+                let known = self.catalog.types[ep.kind.index()]
+                    .host
+                    .groups
+                    .contains_key(&group);
+                match self.read_chunk(ep.kind, ep.peer(), group, attachment, body) {
+                    Ok(Some(chunk)) => {
+                        admitted = (!known).then_some(group);
+                        inbound.chunk(chunk, &mut sink!());
                     }
-                    frame.holding(holding, &mut sink!());
+                    Ok(None) => return,
+                    Err(reason) => {
+                        tracing::debug!(%reason, "Invalid Waggle chunk");
+                        self.env.penalties.insert(link);
+                        return;
+                    }
                 }
-            } else if let Some(key) = id.0.first_chunk()
-                && let Some(group) = self.known(link, *key)
-                && let Some(id) = chunk_id_on(group.type_id, &id.0)
+            }
+            Some(Message::Control(c))
+                if control && c.object_type().0 as usize == ep.kind.index() =>
             {
-                unwanted.push(id);
+                match &c {
+                    ControlMessage::Have(h) if !h.offer => {
+                        if let Some(g) = self.catalog.types[ep.kind.index()]
+                            .host
+                            .groups
+                            .get_mut(&h.group)
+                        {
+                            g.told.insert(ep.peer());
+                        }
+                    }
+                    ControlMessage::Want(w) if !w.probe => {
+                        self.log_claimed_asks(ep.peer(), link, w, |_, _| false)
+                    }
+                    _ => {}
+                }
+                inbound.control(c, &mut sink!());
+                if first && matches!(c, ControlMessage::Join(_)) {
+                    ep.send_control(streams::join_frame(ep.kind, self.digest));
+                }
+            }
+            _ => {
+                self.env.penalties.insert(link);
+                return;
             }
         }
-        frame.finish(&mut sink!());
-        for id in unwanted {
-            self.node.note_unwanted(link, id);
+        inbound.finish(&mut sink!());
+        if let Some(group) = admitted {
+            // The control stream can offer indices before the first proof-checked chunk
+            // makes the group authenticable. Retry those recorded offers now.
+            self.node.on_groups_authenticated(
+                &[group],
+                &mut self.env,
+                &mut self.catalog,
+                &mut self.rng,
+                &mut self.deferred,
+            );
         }
+        ep.joined.store(
+            self.node.is_linked(link, TypeId(ep.kind as u8)),
+            std::sync::atomic::Ordering::Release,
+        );
     }
-
     fn publish(&mut self, p: &Publication) -> Option<GroupId> {
         if (p.kind == Kind::Aggregate && p.ssz.len() > E::max_signed_aggregate_and_proof_size_pq())
             || p.ssz.is_empty()
@@ -740,108 +684,49 @@ impl<E: EthSpec> Session<E> {
         }
     }
 
-    fn write(&mut self, output: &tokio_mpsc::Sender<Action<E>>, track: Option<GroupId>) -> bool {
+    fn write(&mut self, track: Option<GroupId>) -> bool {
         let mut sent = false;
         self.deferred_writes.retain(|group, writes| {
             if self.ranking.held(group) {
                 return !self.ranking.settled(group);
             }
             for &(peer, index) in writes.iter() {
-                if let Some(chunk) = self.node.resolve_chunk(group, index) {
-                    write_chunk(&mut self.catalog, &self.topics, peer, &chunk, output);
+                if let Some(chunk) = self.node.resolve_chunk(group, index)
+                    && let Some(ep) = self
+                        .peers
+                        .values()
+                        .find(|p| p.id == peer)
+                        .and_then(|p| p.routes.get(group.type_id.0 as usize)?.as_ref())
+                {
+                    send_chunk(&mut self.catalog, ep, &chunk);
                 }
             }
             false
         });
-        // A chunk the gossip layer refused leaves its peer not told the claim.
-        while let Ok(Refused { peer, groups }) = self.refused_rx.try_recv() {
-            for group in groups {
-                if let Some(record) = self
-                    .catalog
-                    .types
-                    .get_mut(group.type_id.0 as usize)
-                    .and_then(|of| of.host.groups.get_mut(&group))
-                {
-                    record.told.remove(&peer);
-                }
-            }
-        }
-        // A peer's writes of one pass go as one batch, and nothing waits on
-        // it. A chunk counts as written, and its peer as told the claim, once
-        // queued; a refusal undoes the latter.
-        let mut items = Vec::new();
-        let mut chunks = Vec::new();
         for (&link, peer) in &self.peers {
             while let DispatchOutcome::Send(entry) =
                 self.node.next_to_send(link, &mut self.env, &self.catalog)
             {
-                if let Some(chunk) = entry.chunk {
-                    let group = chunk.group;
-                    if self.ranking.held(&group) {
-                        let writes = self.deferred_writes.entry(group).or_default();
-                        if !self.ranking.settled(&group) && writes.len() < 1024 {
-                            writes.push((peer.id, chunk.index));
-                        }
-                    } else if let Some(item) =
-                        chunk_item(&self.catalog, &self.topics, peer.id, &chunk)
-                    {
-                        chunks.push((items.len(), group));
-                        items.push(item);
-                        if let Some(record) = self
-                            .catalog
-                            .types
-                            .get_mut(group.type_id.0 as usize)
-                            .and_then(|of| of.host.groups.get_mut(&group))
-                        {
-                            record.told.insert(peer.id);
-                        }
-                        sent |= Some(group) == track;
-                    }
-                }
-                let mut send = |group: GroupId, item| {
-                    let Some(topic) = self.topics.get(group.type_id.0 as usize) else {
-                        return;
-                    };
-                    // An offer alone cannot bootstrap a peer using first-seen admission.
-                    items.push((topic.clone(), item));
+                let mut out = Out {
+                    peer,
+                    catalog: &mut self.catalog,
+                    ranking: &self.ranking,
+                    deferred: &mut self.deferred_writes,
+                    track,
+                    sent: false,
                 };
-                let mut buf = [0; MAX_HAVE_STRING];
-                for h in &entry.haves {
-                    if h.offer && self.ranking.held(&h.group) {
-                        continue;
-                    }
-                    let item = if h.offer {
-                        let n = offer_string(h, &mut buf);
-                        RoutedOutput::IHave(vec![MessageId::from(&buf[..n])])
-                    } else {
-                        let n = holding_string(h, &mut buf);
-                        RoutedOutput::IDontWant(vec![MessageId::from(&buf[..n])])
-                    };
-                    send(h.group, item);
-                }
-                for w in &entry.wants {
-                    let mut ids = Vec::new();
-                    want_strings(w, |id| ids.push(MessageId::from(id.as_slice())));
-                    send(w.group, RoutedOutput::IWant(ids));
-                }
+                write_entry(&entry, &WIRE, &mut out);
+                sent |= out.sent;
             }
-            if items.is_empty() {
-                continue;
-            }
-            let batch = Action::WriteBatch {
-                peer: peer.id,
-                items: std::mem::take(&mut items),
-                chunks: std::mem::take(&mut chunks),
-                refused: self.refused_tx.clone(),
-            };
-            let _ = output.blocking_send(batch);
         }
         sent
     }
 
     pub(super) fn run(
         mut self,
-        rx: mpsc::Receiver<Command>,
+        mut rx: tokio_mpsc::Receiver<Command>,
+        mut routes: watch::Receiver<Peers>,
+        runtime: tokio::runtime::Handle,
         output: tokio_mpsc::Sender<Action<E>>,
         forks: Arc<ForkContext>,
     ) {
@@ -856,12 +741,41 @@ impl<E: EthSpec> Session<E> {
             let mut publication = None;
             let mut covered = false;
             let mut track = None;
-            let command = rx.recv_timeout(timeout);
+            let command =
+                runtime.block_on(async { tokio::time::timeout(timeout, rx.recv()).await });
+            if routes.has_changed().unwrap_or(false) {
+                self.subscriptions(&routes.borrow_and_update());
+            }
+            if routes.has_changed().is_err() {
+                break;
+            }
             self.tick();
             match command {
-                Ok(Command::Peers(peers)) => self.subscriptions(peers),
-                Ok(Command::Receive(peer, rpc)) => self.receive(peer, rpc),
-                Ok(Command::Publish(p)) => {
+                Ok(Some(Command::Receive(ep, control, first, bytes))) => {
+                    self.receive(&ep, control, first, &bytes)
+                }
+                Ok(Some(Command::Invalid(ep))) => {
+                    if let Some(link) = self.link(&ep) {
+                        self.env.penalties.insert(link);
+                    }
+                }
+                Ok(Some(Command::Leave(ep))) => {
+                    if let Some(link) = self.link(&ep) {
+                        self.node.on_leave(link, TypeId(ep.kind as u8));
+                        ep.joined.store(false, std::sync::atomic::Ordering::Release);
+                        for g in self.catalog.types[ep.kind.index()].host.groups.values_mut() {
+                            g.told.remove(&ep.peer());
+                        }
+                    }
+                }
+                Ok(Some(Command::Reset(ep))) => {
+                    if self.link(&ep).is_some() {
+                        for g in self.catalog.types[ep.kind.index()].host.groups.values_mut() {
+                            g.told.remove(&ep.peer());
+                        }
+                    }
+                }
+                Ok(Some(Command::Publish(p))) => {
                     covered =
                         p.kind == Kind::Aggregate && self.ranking.local_is_covered::<E>(&p.context);
                     if !covered {
@@ -869,11 +783,11 @@ impl<E: EthSpec> Session<E> {
                     }
                     publication = Some(p);
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Ok(None) => break,
+                Err(_) => {}
             }
             self.validate(&output, &forks);
-            let sent = self.write(&output, track);
+            let sent = self.write(track);
             let sent = track
                 .and_then(|id| {
                     self.catalog
@@ -924,108 +838,70 @@ impl<E: EthSpec> Session<E> {
     }
 }
 
-fn write_to<E: EthSpec>(
-    output: &tokio_mpsc::Sender<Action<E>>,
-    peer: PeerId,
-    topic: &TopicHash,
-    item: RoutedOutput,
-) -> bool {
-    let (reply, result) = mpsc::sync_channel(1);
-    output
-        .blocking_send(Action::Write {
-            peer,
-            topic: topic.clone(),
-            item,
-            reply,
-        })
-        .is_ok()
-        && result.recv().unwrap_or(false)
+struct Out<'a> {
+    peer: &'a Peer,
+    catalog: &'a mut Catalog,
+    ranking: &'a ranking::Ranking,
+    deferred: &'a mut HashMap<GroupId, Vec<(PeerId, u32)>>,
+    track: Option<GroupId>,
+    sent: bool,
 }
 
-/// The message of `chunk` to `peer`. An aggregate's carries its claim to a
-/// peer not told it.
-fn chunk_item(
-    catalog: &Catalog,
-    topics: &[TopicHash; 2],
-    peer: PeerId,
-    chunk: &Chunk,
-) -> Option<(TopicHash, RoutedOutput)> {
-    let group = chunk.group;
-    let index = group.type_id.0 as usize;
-    let topic = topics.get(index)?;
-    let record = catalog.types.get(index)?.host.groups.get(&group)?;
-    let data = if index == Kind::Aggregate.index() {
-        let mut message = Vec::new();
-        let told = record.told.contains(&peer);
-        attach(if told { &[] } else { &record.context }, &mut message);
-        message.extend_from_slice(&chunk.frame);
-        snappy::compress(&message)
-    } else {
-        snappy::compress(&chunk.frame)
-    };
-    let id = MessageId::from(message_id_of(&chunk.cached_id).as_slice());
-    Some((
-        topic.clone(),
-        RoutedOutput::Publish {
-            id,
-            wire_data: data,
-        },
-    ))
+impl FrameOut<Body> for Out<'_> {
+    fn control(&mut self, msg: &ControlMessage, frame: &[u8]) {
+        // The stream writer sends our JOIN immediately after each subscription.
+        if matches!(msg, ControlMessage::Join(_))
+            || matches!(msg,ControlMessage::Have(h) if h.offer && self.ranking.held(&h.group))
+        {
+            return;
+        }
+        if let Some(Some(ep)) = self.peer.routes.get(msg.object_type().0 as usize) {
+            ep.send_control(frame.to_vec());
+        }
+    }
+    fn chunk(&mut self, chunk: &Chunk) {
+        let group = chunk.group;
+        let Some(Some(ep)) = self.peer.routes.get(group.type_id.0 as usize) else {
+            return;
+        };
+        if self.ranking.held(&group) {
+            let writes = self.deferred.entry(group).or_default();
+            if !self.ranking.settled(&group) && writes.len() < 1024 {
+                writes.push((self.peer.id, chunk.index));
+            }
+        } else if send_chunk(self.catalog, ep, chunk) {
+            self.sent |= Some(group) == self.track;
+        }
+    }
 }
 
-fn write_chunk<E: EthSpec>(
-    catalog: &mut Catalog,
-    topics: &[TopicHash; 2],
-    peer: PeerId,
-    chunk: &Chunk,
-    output: &tokio_mpsc::Sender<Action<E>>,
-) -> bool {
-    let group = chunk.group;
-    let index = group.type_id.0 as usize;
-    let Some(topic) = topics.get(index) else {
-        return false;
-    };
-    let Some(record) = catalog
-        .types
-        .get_mut(index)
-        .and_then(|of| of.host.groups.get_mut(&group))
+fn send_chunk(catalog: &mut Catalog, ep: &Endpoint, chunk: &Chunk) -> bool {
+    let Some(g) = catalog.types[ep.kind.index()]
+        .host
+        .groups
+        .get_mut(&chunk.group)
     else {
         return false;
     };
-    let data = if index == Kind::Aggregate.index() {
-        let mut message = Vec::new();
-        attach(
-            if record.told.contains(&peer) {
-                &[]
-            } else {
-                &record.context
-            },
-            &mut message,
-        );
-        message.extend_from_slice(&chunk.frame);
-        snappy::compress(&message)
+    let claim = if ep.kind == Kind::Aggregate && !g.told.contains(&ep.peer()) {
+        g.context.as_slice()
     } else {
-        snappy::compress(&chunk.frame)
+        &[]
     };
-    let accepted = write_to(
-        output,
-        peer,
-        topic,
-        RoutedOutput::Publish {
-            id: MessageId::from(message_id_of(&chunk.cached_id).as_slice()),
-            wire_data: data,
-        },
-    );
-    if accepted {
-        record.told.insert(peer);
+    let data = snappy::compress(&chunk.frame);
+    let mut buf = vec![0; seacast_waggle::chunk_frame_len(claim.len(), data.len())];
+    seacast_waggle::write_chunk(&chunk.group, &WIRE, claim, &data, &mut buf);
+    if ep.send_chunk(buf, data.len()) {
+        g.told.insert(ep.peer());
+        true
+    } else {
+        false
     }
-    accepted
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libp2p::gossipsub::RawMessage;
+    use seacast_gossipsub::split_attached;
     use types::{ForkName, Hash256, MainnetEthSpec, Slot};
 
     // Prysm fb0c6d39e, segmentgossip.signedAggregate(7, 4), mainnet preset.
@@ -1045,9 +921,21 @@ mod tests {
             spec.message_domain_valid_snappy,
         );
         let peer = PeerId::random();
+        let kind = Kind::Aggregate;
+        let (_, control) = behaviour::Behaviour::new();
+        let (worker, _commands) = tokio_mpsc::channel(8);
+        let tasks = streams::StreamTasks::new();
+        let endpoint = Endpoint::open(peer, kind, digest, &control, &worker, None, &tasks);
+        let mut peers = Peers::new();
+        peers.insert(peer, [None, Some(endpoint.clone())]);
+        host.subscriptions(&peers);
+        host.node.on_join(
+            0,
+            seacast_gossipsub::topic_join(TypeId(kind as u8), digest),
+            &mut host.env,
+            &host.catalog,
+        );
         host.tick();
-        host.subscriptions([vec![], vec![(peer, true)]]);
-        let topic = Kind::Aggregate.topic(digest);
         let input = include_bytes!("../../../tests/fixtures/prysm_aggregate_parity.bin");
         let mut bytes = &input[..];
         let (tx, mut rx) = tokio_mpsc::channel(8);
@@ -1055,21 +943,41 @@ mod tests {
             let (len, rest) = bytes.split_first_chunk::<4>().unwrap();
             let (wire, next) = rest.split_at(u32::from_le_bytes(*len) as usize);
             bytes = next;
-            host.receive(
-                peer,
-                RoutedRpc {
-                    messages: vec![RawMessage {
-                        topic: topic.clone(),
-                        data: wire.to_vec(),
-                        source: None,
-                        sequence_number: None,
-                        signature: None,
-                        key: None,
-                        validated: false,
-                    }],
-                    ..Default::default()
-                },
+            // Extract the reference shards from the archived Prysm fixture.
+            let plain = snappy::decompress(wire, 1 << 20).unwrap();
+            let (claim, frame) = split_attached(&plain).unwrap();
+            let group = seacast_gossipsub::topic_group(
+                TypeId(1),
+                Kind::Aggregate.layout().split(frame, &[]).unwrap().group,
             );
+            let first = !host.catalog.types[kind.index()]
+                .host
+                .groups
+                .contains_key(&group);
+            let ask = Ask::new(group, 0);
+            if first {
+                // The control stream offers a systematic shard before any parity shard
+                // arrives on the chunk stream. The host admits the group on its first proof.
+                let offer = seacast_core::Have::offer(group, seacast_core::Bitmap::singleton(0));
+                let asks =
+                    host.node
+                        .on_offer(0, &offer, &mut host.env, &host.catalog, &mut host.rng);
+                assert!(asks.is_empty());
+                assert!(!host.node.outstanding(0, ask));
+            }
+            let body = snappy::compress(frame);
+            let mut bytes = vec![0; seacast_waggle::chunk_frame_len(claim.len(), body.len())];
+            seacast_waggle::write_chunk(&group, &WIRE, claim, &body, &mut bytes);
+            let (message, _) = seacast_waggle::split_frame(&bytes, bytes.len())
+                .unwrap()
+                .unwrap();
+            host.receive(&endpoint, false, first, message);
+            if first {
+                assert!(
+                    host.node.outstanding(0, ask),
+                    "admission retries the early offer"
+                );
+            }
             host.validate(&tx, &forks);
         }
         let Action::Deliver { msg, bytes, .. } = rx.try_recv().expect("reconstructed") else {

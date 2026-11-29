@@ -6840,6 +6840,7 @@ dependencies = [
  "seacast-codec",
  "seacast-core",
  "seacast-gossipsub",
+ "seacast-waggle",
  "serde",
  "sha2 0.10.9",
  "smallvec",
@@ -9516,7 +9517,7 @@ dependencies = [
 [[package]]
 name = "seacast-codec"
 version = "0.1.0"
-source = "git+https://github.com/gattaca-com/seacast-rs?rev=8bfb7ce6454b3a793d6ddaf672e4017d6dca0e58#8bfb7ce6454b3a793d6ddaf672e4017d6dca0e58"
+source = "git+https://github.com/gattaca-com/seacast-rs?rev=50fdaf3f345d9a82eedd2cf40067d335cef4f39d#50fdaf3f345d9a82eedd2cf40067d335cef4f39d"
 dependencies = [
  "seacast-core",
 ]
@@ -9524,7 +9525,7 @@ dependencies = [
 [[package]]
 name = "seacast-core"
 version = "0.1.0"
-source = "git+https://github.com/gattaca-com/seacast-rs?rev=8bfb7ce6454b3a793d6ddaf672e4017d6dca0e58#8bfb7ce6454b3a793d6ddaf672e4017d6dca0e58"
+source = "git+https://github.com/gattaca-com/seacast-rs?rev=50fdaf3f345d9a82eedd2cf40067d335cef4f39d#50fdaf3f345d9a82eedd2cf40067d335cef4f39d"
 dependencies = [
  "fxhash",
 ]
@@ -9532,10 +9533,20 @@ dependencies = [
 [[package]]
 name = "seacast-gossipsub"
 version = "0.1.0"
-source = "git+https://github.com/gattaca-com/seacast-rs?rev=8bfb7ce6454b3a793d6ddaf672e4017d6dca0e58#8bfb7ce6454b3a793d6ddaf672e4017d6dca0e58"
+source = "git+https://github.com/gattaca-com/seacast-rs?rev=50fdaf3f345d9a82eedd2cf40067d335cef4f39d#50fdaf3f345d9a82eedd2cf40067d335cef4f39d"
 dependencies = [
  "seacast-codec",
  "seacast-core",
+]
+
+[[package]]
+name = "seacast-waggle"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/seacast-rs?rev=50fdaf3f345d9a82eedd2cf40067d335cef4f39d#50fdaf3f345d9a82eedd2cf40067d335cef4f39d"
+dependencies = [
+ "seacast-codec",
+ "seacast-core",
+ "seacast-gossipsub",
 ]
 
 [[package]]

@@ -1,5 +1,4 @@
-//! Complete aggregate payload-copy accounting. All observer callbacks and timer drains run on
-//! the owning network task. No traffic is inferred from publication recipient estimates.
+//! Complete aggregate payload-copy accounting. GossipSub and Waggle observe actual per-peer copies.
 
 use crate::types::{GossipEncoding, GossipKind, GossipTopic};
 use libp2p::gossipsub::{PayloadDirection, TopicHash};
@@ -9,10 +8,28 @@ use std::time::Duration;
 use types::{ChainSpec, ForkContext, ForkName};
 
 pub(super) struct PqTraffic {
-    collector: Arc<Collector>,
+    pub(super) collector: Arc<Collector>,
     interval: tokio::time::Interval,
 }
 
+#[derive(Clone)]
+pub(super) struct WaggleTraffic {
+    collector: Arc<Collector>,
+    topic: TopicHash,
+}
+impl WaggleTraffic {
+    pub(super) fn new(collector: Arc<Collector>, topic: TopicHash) -> Self {
+        Self { collector, topic }
+    }
+    pub(super) fn sent(&self, bytes: usize) {
+        self.collector
+            .observe(Direction::Tx, self.topic.as_str(), bytes);
+    }
+    pub(super) fn received(&self, bytes: usize) {
+        self.collector
+            .observe(Direction::Rx, self.topic.as_str(), bytes);
+    }
+}
 impl PqTraffic {
     pub(super) fn new(
         spec: &ChainSpec,
@@ -29,18 +46,27 @@ impl PqTraffic {
         }
         let topics = names
             .into_iter()
-            .map(|name| Topic {
-                name,
-                rx_scope: Scope {
-                    code_location: "gossipsub::Behaviour::on_connection_handler_event Message entry, both decoded lists before filtering".into(),
-                    payload_encoding: Encoding::Compressed,
-                    copy_basis: CopyBasis::AllReceivedCopies,
-                },
-                tx_scope: Scope {
-                    code_location: "gossipsub::Behaviour::send_message after peer.messages.try_push succeeds".into(),
-                    payload_encoding: Encoding::Compressed,
-                    copy_basis: CopyBasis::PerRecipient,
-                },
+            .map(|name| {
+                let (rx, tx) = if name.contains("/beacon_aggregate_and_proof_segment/") {
+                    ("Waggle decoded inbound chunk pieces before validation",
+                     "Waggle per-recipient compressed chunk pieces after stream flush")
+                } else {
+                    ("gossipsub::Behaviour::on_connection_handler_event Message entry, both decoded lists before filtering",
+                     "gossipsub::Behaviour::send_message after peer.messages.try_push succeeds")
+                };
+                Topic {
+                    name,
+                    rx_scope: Scope {
+                        code_location: rx.into(),
+                        payload_encoding: Encoding::Compressed,
+                        copy_basis: CopyBasis::AllReceivedCopies,
+                    },
+                    tx_scope: Scope {
+                        code_location: tx.into(),
+                        payload_encoding: Encoding::Compressed,
+                        copy_basis: CopyBasis::PerRecipient,
+                    },
+                }
             })
             .collect();
         let collector = Collector::new(recorder.clone(), topics, Limits::default())?;
@@ -60,6 +86,12 @@ impl PqTraffic {
     ) -> impl Fn(PayloadDirection, &TopicHash, usize) + Send + Sync + 'static {
         let collector = self.collector.clone();
         move |direction, topic, bytes| {
+            if !topic
+                .as_str()
+                .ends_with("/beacon_aggregate_and_proof/ssz_snappy")
+            {
+                return;
+            }
             collector.observe(
                 match direction {
                     PayloadDirection::Inbound => Direction::Rx,

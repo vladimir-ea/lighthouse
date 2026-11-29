@@ -182,7 +182,7 @@ kzg = { path = "crypto/kzg" }
 lean_vm = { git = "https://github.com/leanEthereum/leanVM", rev = "351f7ae421529ce164ed747eee1f78bdeaec3e80", features = ["cpu_tiers"] }
 lean_xmss = { git = "https://github.com/leanEthereum/leanVM", rev = "351f7ae421529ce164ed747eee1f78bdeaec3e80" }
 leanvm_claims = { package = "claims", git = "https://github.com/leanEthereum/leanVM", rev = "351f7ae421529ce164ed747eee1f78bdeaec3e80" }
-libp2p = { git = "https://github.com/vladimir-ea/rust-libp2p", rev = "89c7870bd511e348fbb0c19fcb29e14026f7ec3c", default-features = false, features = ["identify", "yamux", "noise", "dns", "tcp", "tokio", "secp256k1", "macros", "metrics", "quic", "upnp", "gossipsub", "gossipsub-partial-messages", "gossipsub-topic-routing"] }
+libp2p = { git = "https://github.com/vladimir-ea/rust-libp2p", rev = "89c7870bd511e348fbb0c19fcb29e14026f7ec3c", default-features = false, features = ["identify", "yamux", "noise", "dns", "tcp", "tokio", "secp256k1", "macros", "metrics", "quic", "upnp", "gossipsub", "gossipsub-partial-messages"] }
 libp2p-mplex = { git = "https://github.com/vladimir-ea/rust-libp2p", rev = "89c7870bd511e348fbb0c19fcb29e14026f7ec3c" }
 lighthouse_network = { path = "beacon_node/lighthouse_network" }
 lighthouse_validator_store = { path = "validator_client/lighthouse_validator_store" }
@@ -235,9 +235,10 @@ rust_eth_kzg = "0.9"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 safe_arith = "0.1"
-seacast-codec = { git = "https://github.com/gattaca-com/seacast-rs", rev = "8bfb7ce6454b3a793d6ddaf672e4017d6dca0e58" }
-seacast-core = { git = "https://github.com/gattaca-com/seacast-rs", rev = "8bfb7ce6454b3a793d6ddaf672e4017d6dca0e58" }
-seacast-gossipsub = { git = "https://github.com/gattaca-com/seacast-rs", rev = "8bfb7ce6454b3a793d6ddaf672e4017d6dca0e58" }
+seacast-codec = { git = "https://github.com/gattaca-com/seacast-rs", rev = "50fdaf3f345d9a82eedd2cf40067d335cef4f39d" }
+seacast-core = { git = "https://github.com/gattaca-com/seacast-rs", rev = "50fdaf3f345d9a82eedd2cf40067d335cef4f39d" }
+seacast-gossipsub = { git = "https://github.com/gattaca-com/seacast-rs", rev = "50fdaf3f345d9a82eedd2cf40067d335cef4f39d" }
+seacast-waggle = { git = "https://github.com/gattaca-com/seacast-rs", rev = "50fdaf3f345d9a82eedd2cf40067d335cef4f39d" }
 sensitive_url = { version = "0.1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

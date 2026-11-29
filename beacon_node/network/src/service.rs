@@ -23,7 +23,7 @@ use lighthouse_network::rpc::StatusMessage;
 use lighthouse_network::rpc::methods;
 use lighthouse_network::rpc::methods::RpcResponse;
 use lighthouse_network::service::{GossipOrigin, Network};
-use lighthouse_network::types::{GossipKind, PubsubPartialMessage};
+use lighthouse_network::types::PubsubPartialMessage;
 use lighthouse_network::{
     Context, PeerAction, PubsubMessage, ReportSource, Response, Subnet,
     rpc::{GoodbyeReason, RpcErrorResponse},
@@ -38,7 +38,6 @@ use logging::{TimeLatch, crit};
 use slot_clock::SlotClock;
 use std::collections::BTreeSet;
 use std::{
-    collections::HashSet,
     pin::Pin,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -986,16 +985,11 @@ impl<T: BeaconChainTypes> NetworkService<T> {
             &self.network_globals.as_topic_config(),
             &self.fork_context.spec,
         );
-        let core_topics: HashSet<&GossipKind> = HashSet::from_iter(&core_topics);
-        let current_digest = self.fork_context.current_fork_digest();
-        let subscriptions = self.network_globals.gossipsub_subscriptions.read();
-        let subscribed_topics: HashSet<&GossipKind> = subscriptions
-            .iter()
-            .filter(|topic| topic.fork_digest == current_digest)
-            .map(|topic| topic.kind())
-            .collect();
-
-        core_topics.is_subset(&subscribed_topics)
+        let digest = self.fork_context.current_fork_digest();
+        core_topics.into_iter().all(|kind| {
+            self.libp2p
+                .is_subscribed(&GossipTopic::new(kind, GossipEncoding::default(), digest))
+        })
     }
 
     /// Sends a `Status` request to a peer.

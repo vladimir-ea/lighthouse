@@ -69,6 +69,7 @@ pub enum PeerAction {
 #[derive(Debug)]
 pub enum ReportSource {
     Gossipsub,
+    Waggle,
     RPC,
     Processor,
     SyncService,
@@ -79,6 +80,7 @@ impl From<ReportSource> for &'static str {
     fn from(report_source: ReportSource) -> &'static str {
         match report_source {
             ReportSource::Gossipsub => "gossipsub",
+            ReportSource::Waggle => "waggle",
             ReportSource::RPC => "rpc_error",
             ReportSource::Processor => "processor",
             ReportSource::SyncService => "sync",
