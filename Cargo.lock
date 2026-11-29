@@ -6365,6 +6365,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 [[package]]
 name = "libp2p"
 version = "0.58.0"
+source = "git+https://github.com/vladimir-ea/rust-libp2p?rev=89c7870bd511e348fbb0c19fcb29e14026f7ec3c#89c7870bd511e348fbb0c19fcb29e14026f7ec3c"
 dependencies = [
  "bytes",
  "either",
@@ -6395,6 +6396,7 @@ dependencies = [
 [[package]]
 name = "libp2p-allow-block-list"
 version = "0.8.0"
+source = "git+https://github.com/vladimir-ea/rust-libp2p?rev=89c7870bd511e348fbb0c19fcb29e14026f7ec3c#89c7870bd511e348fbb0c19fcb29e14026f7ec3c"
 dependencies = [
  "libp2p-core",
  "libp2p-identity",
@@ -6404,6 +6406,7 @@ dependencies = [
 [[package]]
 name = "libp2p-connection-limits"
 version = "0.8.0"
+source = "git+https://github.com/vladimir-ea/rust-libp2p?rev=89c7870bd511e348fbb0c19fcb29e14026f7ec3c#89c7870bd511e348fbb0c19fcb29e14026f7ec3c"
 dependencies = [
  "libp2p-core",
  "libp2p-identity",
@@ -6414,6 +6417,7 @@ dependencies = [
 [[package]]
 name = "libp2p-core"
 version = "0.44.0"
+source = "git+https://github.com/vladimir-ea/rust-libp2p?rev=89c7870bd511e348fbb0c19fcb29e14026f7ec3c#89c7870bd511e348fbb0c19fcb29e14026f7ec3c"
 dependencies = [
  "either",
  "fnv",
@@ -6437,6 +6441,7 @@ dependencies = [
 [[package]]
 name = "libp2p-dns"
 version = "0.45.1"
+source = "git+https://github.com/vladimir-ea/rust-libp2p?rev=89c7870bd511e348fbb0c19fcb29e14026f7ec3c#89c7870bd511e348fbb0c19fcb29e14026f7ec3c"
 dependencies = [
  "futures",
  "hickory-resolver",
@@ -6450,6 +6455,7 @@ dependencies = [
 [[package]]
 name = "libp2p-gossipsub"
 version = "0.51.0"
+source = "git+https://github.com/vladimir-ea/rust-libp2p?rev=89c7870bd511e348fbb0c19fcb29e14026f7ec3c#89c7870bd511e348fbb0c19fcb29e14026f7ec3c"
 dependencies = [
  "async-channel 2.5.0",
  "asynchronous-codec",
@@ -6479,6 +6485,7 @@ dependencies = [
 [[package]]
 name = "libp2p-identify"
 version = "0.49.0"
+source = "git+https://github.com/vladimir-ea/rust-libp2p?rev=89c7870bd511e348fbb0c19fcb29e14026f7ec3c#89c7870bd511e348fbb0c19fcb29e14026f7ec3c"
 dependencies = [
  "asynchronous-codec",
  "either",
@@ -6518,6 +6525,7 @@ dependencies = [
 [[package]]
 name = "libp2p-mdns"
 version = "0.50.0"
+source = "git+https://github.com/vladimir-ea/rust-libp2p?rev=89c7870bd511e348fbb0c19fcb29e14026f7ec3c#89c7870bd511e348fbb0c19fcb29e14026f7ec3c"
 dependencies = [
  "futures",
  "hickory-proto",
@@ -6535,6 +6543,7 @@ dependencies = [
 [[package]]
 name = "libp2p-metrics"
 version = "0.19.0"
+source = "git+https://github.com/vladimir-ea/rust-libp2p?rev=89c7870bd511e348fbb0c19fcb29e14026f7ec3c#89c7870bd511e348fbb0c19fcb29e14026f7ec3c"
 dependencies = [
  "futures",
  "libp2p-core",
@@ -6550,6 +6559,7 @@ dependencies = [
 [[package]]
 name = "libp2p-mplex"
 version = "0.44.0"
+source = "git+https://github.com/vladimir-ea/rust-libp2p?rev=89c7870bd511e348fbb0c19fcb29e14026f7ec3c#89c7870bd511e348fbb0c19fcb29e14026f7ec3c"
 dependencies = [
  "asynchronous-codec",
  "bytes",
@@ -6567,6 +6577,7 @@ dependencies = [
 [[package]]
 name = "libp2p-noise"
 version = "0.47.0"
+source = "git+https://github.com/vladimir-ea/rust-libp2p?rev=89c7870bd511e348fbb0c19fcb29e14026f7ec3c#89c7870bd511e348fbb0c19fcb29e14026f7ec3c"
 dependencies = [
  "asynchronous-codec",
  "bytes",
@@ -6589,6 +6600,7 @@ dependencies = [
 [[package]]
 name = "libp2p-quic"
 version = "0.14.0"
+source = "git+https://github.com/vladimir-ea/rust-libp2p?rev=89c7870bd511e348fbb0c19fcb29e14026f7ec3c#89c7870bd511e348fbb0c19fcb29e14026f7ec3c"
 dependencies = [
  "futures",
  "futures-timer",
@@ -6609,6 +6621,7 @@ dependencies = [
 [[package]]
 name = "libp2p-swarm"
 version = "0.49.0"
+source = "git+https://github.com/vladimir-ea/rust-libp2p?rev=89c7870bd511e348fbb0c19fcb29e14026f7ec3c#89c7870bd511e348fbb0c19fcb29e14026f7ec3c"
 dependencies = [
  "either",
  "fnv",
@@ -6631,6 +6644,7 @@ dependencies = [
 [[package]]
 name = "libp2p-swarm-derive"
 version = "0.36.0"
+source = "git+https://github.com/vladimir-ea/rust-libp2p?rev=89c7870bd511e348fbb0c19fcb29e14026f7ec3c#89c7870bd511e348fbb0c19fcb29e14026f7ec3c"
 dependencies = [
  "heck",
  "quote",
@@ -6640,6 +6654,7 @@ dependencies = [
 [[package]]
 name = "libp2p-tcp"
 version = "0.45.0"
+source = "git+https://github.com/vladimir-ea/rust-libp2p?rev=89c7870bd511e348fbb0c19fcb29e14026f7ec3c#89c7870bd511e348fbb0c19fcb29e14026f7ec3c"
 dependencies = [
  "futures",
  "futures-timer",
@@ -6654,6 +6669,7 @@ dependencies = [
 [[package]]
 name = "libp2p-tls"
 version = "0.7.0"
+source = "git+https://github.com/vladimir-ea/rust-libp2p?rev=89c7870bd511e348fbb0c19fcb29e14026f7ec3c#89c7870bd511e348fbb0c19fcb29e14026f7ec3c"
 dependencies = [
  "futures",
  "futures-rustls",
@@ -6671,6 +6687,7 @@ dependencies = [
 [[package]]
 name = "libp2p-upnp"
 version = "0.8.0"
+source = "git+https://github.com/vladimir-ea/rust-libp2p?rev=89c7870bd511e348fbb0c19fcb29e14026f7ec3c#89c7870bd511e348fbb0c19fcb29e14026f7ec3c"
 dependencies = [
  "futures",
  "futures-timer",
@@ -6684,6 +6701,7 @@ dependencies = [
 [[package]]
 name = "libp2p-yamux"
 version = "0.48.0"
+source = "git+https://github.com/vladimir-ea/rust-libp2p?rev=89c7870bd511e348fbb0c19fcb29e14026f7ec3c#89c7870bd511e348fbb0c19fcb29e14026f7ec3c"
 dependencies = [
  "futures",
  "libp2p-core",
@@ -7357,6 +7375,7 @@ dependencies = [
 [[package]]
 name = "multistream-select"
 version = "0.14.0"
+source = "git+https://github.com/vladimir-ea/rust-libp2p?rev=89c7870bd511e348fbb0c19fcb29e14026f7ec3c#89c7870bd511e348fbb0c19fcb29e14026f7ec3c"
 dependencies = [
  "bytes",
  "futures",
@@ -8557,6 +8576,7 @@ dependencies = [
 [[package]]
 name = "prost-codec"
 version = "0.5.0"
+source = "git+https://github.com/vladimir-ea/rust-libp2p?rev=89c7870bd511e348fbb0c19fcb29e14026f7ec3c#89c7870bd511e348fbb0c19fcb29e14026f7ec3c"
 dependencies = [
  "asynchronous-codec",
  "bytes",
@@ -9391,6 +9411,7 @@ dependencies = [
 [[package]]
 name = "rw-stream-sink"
 version = "0.5.0"
+source = "git+https://github.com/vladimir-ea/rust-libp2p?rev=89c7870bd511e348fbb0c19fcb29e14026f7ec3c#89c7870bd511e348fbb0c19fcb29e14026f7ec3c"
 dependencies = [
  "futures",
  "pin-project",

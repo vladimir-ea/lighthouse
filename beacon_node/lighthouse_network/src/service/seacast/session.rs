@@ -583,9 +583,10 @@ impl<E: EthSpec> Session<E> {
                 want.group = group;
                 if !want.probe {
                     let in_rpc = |g: &GroupId, i: u32| {
-                        rpc.idontwant.iter().filter_map(|id| read_holding(&id.0)).any(|h| {
-                            h.group.key == g.key && h.bits.has(i)
-                        })
+                        rpc.idontwant
+                            .iter()
+                            .filter_map(|id| read_holding(&id.0))
+                            .any(|h| h.group.key == g.key && h.bits.has(i))
                     };
                     self.log_claimed_asks(peer, link, &want, in_rpc);
                 }
@@ -963,7 +964,13 @@ fn chunk_item(
         snappy::compress(&chunk.frame)
     };
     let id = MessageId::from(message_id_of(&chunk.cached_id).as_slice());
-    Some((topic.clone(), RoutedOutput::Publish { id, wire_data: data }))
+    Some((
+        topic.clone(),
+        RoutedOutput::Publish {
+            id,
+            wire_data: data,
+        },
+    ))
 }
 
 fn write_chunk<E: EthSpec>(
