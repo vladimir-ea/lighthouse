@@ -115,6 +115,8 @@ pub fn get_config<E: EthSpec>(
     client_config.network.seacast_only = cli_args.get_flag("seacast-only");
     client_config.network.seacast_uplink_mbps =
         cli_args.get_one::<u32>("seacast-uplink-mbps").copied();
+    client_config.network.seacast_waggle_single_stream =
+        cli_args.get_flag("seacast-waggle-single-stream");
 
     let enable_partial_columns = parse_required::<bool>(cli_args, "enable-partial-columns")?;
 

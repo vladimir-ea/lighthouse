@@ -520,7 +520,7 @@ impl<E: EthSpec> Session<E> {
                 }
             }
             Some(Message::Control(c))
-                if control && c.object_type().0 as usize == ep.kind.index() =>
+                if (control || ep.single) && c.object_type().0 as usize == ep.kind.index() =>
             {
                 match &c {
                     ControlMessage::Have(h) if !h.offer => {
@@ -925,7 +925,7 @@ mod tests {
         let (_, control) = behaviour::Behaviour::new();
         let (worker, _commands) = tokio_mpsc::channel(8);
         let tasks = streams::StreamTasks::new();
-        let endpoint = Endpoint::open(peer, kind, digest, &control, &worker, None, &tasks);
+        let endpoint = Endpoint::open(peer, kind, digest, &control, &worker, None, &tasks, false);
         let mut peers = Peers::new();
         peers.insert(peer, [None, Some(endpoint.clone())]);
         host.subscriptions(&peers);
@@ -993,6 +993,40 @@ mod tests {
             "2046372c40830fe8998f9ae1bfe372957f2ffd0270de3190cf0dad31fd9f0b17"
         );
         assert!(rx.try_recv().is_err());
+    }
+
+    /// With one stream a type, a control message on the chunk stream is taken;
+    /// with two, it is a violation.
+    #[test]
+    fn control_on_the_chunk_stream_follows_the_mode() {
+        let spec = ForkName::Pq.make_genesis_spec(MainnetEthSpec::default_spec());
+        let forks = ForkContext::new::<MainnetEthSpec>(Slot::new(0), Hash256::ZERO, &spec);
+        let digest = forks.current_fork_digest();
+        for single in [false, true] {
+            let mut host = Session::<MainnetEthSpec>::new(
+                digest,
+                0,
+                Duration::from_secs(12),
+                spec.max_payload_size as usize,
+                100,
+                spec.message_domain_valid_snappy,
+            );
+            let (peer, kind) = (PeerId::random(), Kind::Payload);
+            let (_, control) = behaviour::Behaviour::new();
+            let (worker, _commands) = tokio_mpsc::channel(8);
+            let tasks = streams::StreamTasks::new();
+            let endpoint =
+                Endpoint::open(peer, kind, digest, &control, &worker, None, &tasks, single);
+            let mut peers = Peers::new();
+            peers.insert(peer, [Some(endpoint.clone()), None]);
+            host.subscriptions(&peers);
+            let frame = streams::join_frame(kind, digest);
+            let (message, _) = seacast_waggle::split_frame(&frame, frame.len())
+                .unwrap()
+                .unwrap();
+            host.receive(&endpoint, false, true, message);
+            assert_eq!(host.env.penalties.is_empty(), single, "single = {single}");
+        }
     }
 }
 

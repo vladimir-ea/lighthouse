@@ -479,6 +479,10 @@ Options:
           Use SEACAST over Waggle exclusively for execution payload envelopes
           and attestation aggregates. Disables both whole-message topics and
           fallback. Segmented aggregates require the PQ fork.
+      --seacast-waggle-single-stream
+          Send each object type's SEACAST control messages on its Waggle chunk
+          stream instead of a control stream of their own. Every node of the
+          network must do the same.
   -V, --version
           Print version
 

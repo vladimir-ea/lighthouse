@@ -164,6 +164,10 @@ pub struct Config {
     pub seacast_only: bool,
     #[serde(default)]
     pub seacast_uplink_mbps: Option<u32>,
+    /// On Waggle, send a type's control messages on its chunk stream instead
+    /// of a control stream of their own. Every node of a network does the same.
+    #[serde(default)]
+    pub seacast_waggle_single_stream: bool,
 }
 
 impl Config {
@@ -405,6 +409,7 @@ impl Default for Config {
             seacast_payload_only: false,
             seacast_only: false,
             seacast_uplink_mbps: None,
+            seacast_waggle_single_stream: false,
         }
     }
 }

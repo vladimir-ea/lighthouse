@@ -144,6 +144,8 @@ pub(super) struct Endpoint {
     queues: [mpsc::Sender<Outbound>; 2],
     readers: [Arc<Semaphore>; 2],
     pub joined: AtomicBool,
+    /// Control messages go on the chunk stream: no control stream is opened.
+    pub single: bool,
     cancel: CancellationToken,
     metrics: Option<WaggleTraffic>,
 }
@@ -157,6 +159,7 @@ impl Endpoint {
         worker: &mpsc::Sender<Command>,
         metrics: Option<WaggleTraffic>,
         tasks: &StreamTasks,
+        single: bool,
     ) -> Arc<Self> {
         let (data, chunks) = mpsc::channel(64);
         let (control, controls) = mpsc::channel(64);
@@ -166,10 +169,14 @@ impl Endpoint {
             queues: [data, control],
             readers: [Arc::new(Semaphore::new(1)), Arc::new(Semaphore::new(1))],
             joined: AtomicBool::new(false),
+            single,
             cancel: CancellationToken::new(),
             metrics,
         });
         for (urgent, rx) in [(false, chunks), (true, controls)] {
+            if urgent && single {
+                continue;
+            }
             let ep = endpoint.clone();
             let ctl = ctl.clone();
             let worker = worker.clone();
@@ -215,7 +222,8 @@ impl Endpoint {
     }
 
     fn enqueue(&self, control: bool, frame: Outbound) -> bool {
-        !self.cancel.is_cancelled() && self.queues[usize::from(control)].try_send(frame).is_ok()
+        let lane = usize::from(control && !self.single);
+        !self.cancel.is_cancelled() && self.queues[lane].try_send(frame).is_ok()
     }
 
     async fn writer(
@@ -233,7 +241,8 @@ impl Endpoint {
             match timeout(SETUP, ctl.open(self.peer)).await {
                 Ok(Ok(mut stream)) => {
                     stream.ignore_for_keep_alive();
-                    let initial_join = topic.control.then_some(join.as_slice());
+                    // The JOIN opens the stream that carries the control messages.
+                    let initial_join = (topic.control || self.single).then_some(join.as_slice());
                     let metrics = self.metrics.as_ref().filter(|_| !topic.control);
                     if let Err(e) = write_frames(
                         stream,
@@ -251,7 +260,7 @@ impl Endpoint {
                     if worker.send(Command::Reset(self.clone())).await.is_err() {
                         return;
                     }
-                    if !topic.control {
+                    if !topic.control && !self.single {
                         self.send_control(join.clone());
                     }
                 }
