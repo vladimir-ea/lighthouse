@@ -759,10 +759,10 @@ pub fn cli_app() -> Command {
             .action(ArgAction::SetTrue).requires("seacast-uplink-mbps")
             .help("Use SEACAST over Waggle exclusively for execution payload envelopes and attestation aggregates. \
                 Disables both whole-message topics and fallback. Segmented aggregates require the PQ fork."))
-        .arg(Arg::new("seacast-waggle-single-stream").long("seacast-waggle-single-stream")
+        .arg(Arg::new("seacast-waggle-control-stream").long("seacast-waggle-control-stream")
             .action(ArgAction::SetTrue)
-            .help("Send each object type's SEACAST control messages on its Waggle chunk stream instead of a \
-                control stream of their own. Every node of the network must do the same."))
+            .help("Send each object type's SEACAST control messages on a Waggle control stream of their own \
+                instead of its chunk stream. Every node of the network must do the same."))
         .group(ArgGroup::new("segmented-payloads")
             .args(["enable-segmented-payload-gossip", "seacast-only"]).multiple(true))
         .arg(

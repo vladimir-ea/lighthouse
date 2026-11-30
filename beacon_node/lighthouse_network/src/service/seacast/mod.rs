@@ -360,7 +360,7 @@ impl<E: EthSpec> Router<E> {
                 &worker.commands,
                 self.traffic_for(digest, kind),
                 &self.streams,
-                self.config.seacast_waggle_single_stream,
+                !self.config.seacast_waggle_control_stream,
             );
             worker
                 .peers
