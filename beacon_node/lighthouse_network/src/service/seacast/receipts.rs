@@ -105,6 +105,25 @@ impl<E: EthSpec> Receipts<E> {
             _ => None,
         }
     }
+    /// The verdict on a whole copy. `true`: the copy is on record, so a
+    /// reconstruction may be waiting on its verdict.
+    pub(in crate::service) fn whole_validated(
+        &mut self,
+        id: &MessageId,
+        verdict: MessageAcceptance,
+    ) -> bool {
+        let Some((until, state @ State::Whole)) = self.live.get_mut(id) else {
+            return false;
+        };
+        if verdict == MessageAcceptance::Accept {
+            *state = State::Accepted;
+            *until = Instant::now() + self.lifetime;
+        }
+        true
+    }
+    pub(in crate::service) fn accepted(&self, id: &MessageId) -> bool {
+        matches!(self.live.get(id), Some((_, State::Accepted)))
+    }
     pub(in crate::service) fn expire(&mut self) -> Option<NetworkEvent<E>> {
         let now = Instant::now();
         let mut retry = None;
@@ -174,6 +193,22 @@ mod tests {
         );
         assert_eq!(receipts.buffered, 0);
         assert!(matches!(receipts.whole(whole(&b, peer)), Whole::Accept(..)));
+    }
+    #[test]
+    fn whole_copy_verdict_stands_for_a_later_reconstruction() {
+        let mut receipts = Receipts::new(Duration::from_secs(12));
+        let (a, b) = (MessageId::from(vec![0; 20]), MessageId::from(vec![1; 20]));
+        let peer = PeerId::random();
+        assert!(!receipts.whole_validated(&a, MessageAcceptance::Accept));
+        for (id, verdict) in [
+            (&a, MessageAcceptance::Accept),
+            (&b, MessageAcceptance::Reject),
+        ] {
+            assert!(matches!(receipts.whole(whole(id, peer)), Whole::Deliver(_)));
+            assert!(receipts.whole_validated(id, verdict));
+            assert!(!receipts.reconstructed(id));
+            assert_eq!(receipts.accepted(id), verdict == MessageAcceptance::Accept);
+        }
     }
     #[test]
     fn retries_whole_copy_if_consensus_drops_reconstruction() {

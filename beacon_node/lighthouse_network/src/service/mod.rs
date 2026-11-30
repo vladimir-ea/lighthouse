@@ -1198,6 +1198,9 @@ impl<E: EthSpec> Network<E> {
             )
         }
 
+        if let Some(router) = &mut self.seacast {
+            router.whole_verdict(&message_id, validation_result);
+        }
         self.gossipsub_mut().report_message_validation_result(
             &message_id,
             propagation_source,
@@ -2401,6 +2404,9 @@ impl<E: EthSpec> Network<E> {
         verdict: MessageAcceptance,
         origin: GossipOrigin,
     ) {
+        if let Some(router) = &self.seacast {
+            router.verdict(&id, verdict);
+        }
         if let Some(source) = self
             .seacast
             .as_mut()
@@ -2447,7 +2453,15 @@ impl<E: EthSpec> Network<E> {
                         seacast::Action::Fallback { topic, bytes } => self.publish_whole(topic, bytes),
                         seacast::Action::Penalize(peer) => self.report_peer(&peer, PeerAction::HighToleranceError, ReportSource::Waggle, "invalid_seacast_entry"),
                         seacast::Action::Deliver { msg, source, topic, id, bytes } => {
-                            if !self.seacast.as_mut().is_some_and(|r| r.receipts.reconstructed(&id)) { continue }
+                            let Some(router) = self.seacast.as_mut() else { continue };
+                            if !router.receipts.reconstructed(&id) {
+                                // A whole copy came first: accepted, its verdict stands
+                                // for the reconstruction. Still pending, it follows.
+                                if router.receipts.accepted(&id) {
+                                    router.verdict(&id, MessageAcceptance::Accept);
+                                }
+                                continue
+                            }
                             let decoded_bytes = bytes.len();
                             if matches!(msg, PubsubMessage::AggregateAndProofAttestation(_)) && let Some(stamp) = pq_measurement::point() {
                                 pq_measurement::gossip::received_at(topic.as_str(), &format!("0x{}", hex::encode(&id.0)), decoded_bytes, stamp);

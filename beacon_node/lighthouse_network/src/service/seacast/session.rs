@@ -66,7 +66,6 @@ struct Env {
     timers: BinaryHeap<Reverse<(Instant, u64, TimerEvent)>>,
     sequence: u64,
     jobs: Vec<(GroupId, Shape, Vec<Chunk>)>,
-    delivered: Vec<(GroupId, Body)>,
     penalties: HashSet<Link>,
 }
 impl RuntimeEnv<Body> for Env {
@@ -85,9 +84,8 @@ impl RuntimeEnv<Body> for Env {
     fn start_decode(&mut self, group: GroupId, job: DecodeJob<'_, Body>) {
         self.jobs.push((group, *job.shape, job.chunks.to_vec()));
     }
-    fn deliver(&mut self, group: GroupId, bytes: Body) {
-        self.delivered.push((group, bytes));
-    }
+    // A body is handed on at its decode, before the node is told of it.
+    fn deliver(&mut self, _: GroupId, _: Body) {}
     fn penalise(&mut self, peer: Link, reason: PenaltyReason) {
         tracing::warn!(link = ?peer, ?reason, "SEACAST penalty");
         // An ask overtaken by the asker's own holding: logged at receipt,
@@ -104,10 +102,19 @@ struct Peer {
     routes: [Option<Arc<Endpoint>>; 2],
 }
 
+/// A group decoded and handed on, until the consensus verdict on its body.
+struct Awaiting {
+    group: GroupId,
+    body: Body,
+    rebuilt: PreallocVec<Chunk>,
+}
+
 pub(super) struct Session<E: EthSpec> {
     node: SeacastNode<Body>,
     ranking: ranking::Ranking,
     deferred_writes: HashMap<GroupId, Vec<(PeerId, u32)>>,
+    /// By the id of the whole message each was handed on as.
+    awaiting: HashMap<MessageId, Awaiting>,
     catalog: Catalog,
     env: Env,
     rng: SplitMix64,
@@ -166,13 +173,13 @@ impl<E: EthSpec> Session<E> {
             timers: BinaryHeap::new(),
             sequence: 0,
             jobs: vec![],
-            delivered: vec![],
             penalties: HashSet::new(),
         };
         env.schedule_after(config.heartbeat, TimerEvent::Heartbeat);
         Self {
             ranking: Default::default(),
             deferred_writes: HashMap::new(),
+            awaiting: HashMap::new(),
             max_peers: config.capacities.max_peers,
             heartbeat: config.heartbeat,
             node: SeacastNode::new(config),
@@ -230,6 +237,7 @@ impl<E: EthSpec> Session<E> {
         if slot != self.wall_slot {
             self.ranking.clear();
             self.deferred_writes.clear();
+            self.awaiting.clear();
         }
         self.wall_slot = slot;
         while self
@@ -629,9 +637,6 @@ impl<E: EthSpec> Session<E> {
             let body = self
                 .catalog
                 .decode(&group, &available, &shape, &mut rebuilt);
-            if body.is_none() {
-                self.ranking.settle(group, false);
-            }
             tracing::info!(
                 t = group.type_id.0,
                 group = %format_args!("{:016x}", key8(&group.key)),
@@ -639,42 +644,19 @@ impl<E: EthSpec> Session<E> {
                 ok = body.is_some(),
                 "SEACAST group decoded"
             );
-            self.node.on_decoded(
-                group,
-                body,
-                rebuilt.as_slice(),
-                &mut self.env,
-                &mut self.catalog,
-                &mut self.rng,
-            );
-        }
-        for (group, body) in self.env.delivered.drain(..) {
-            let Some(kind) = KINDS.get(group.type_id.0 as usize).copied() else {
-                continue;
-            };
-            let Some(record) = self.catalog.types[kind.index()].host.groups.get(&group) else {
-                continue;
-            };
-            let Some(source) = record.source else {
-                continue;
-            };
-            let topic = topic(kind.whole(), self.digest);
-            let msg = (body.len() <= self.max_body)
-                .then(|| PubsubMessage::decode(&topic, &body, forks).ok())
-                .flatten()
-                .filter(|msg| {
-                    object_context(msg).is_some_and(|(_, context)| context == record.context)
-                });
-            self.ranking.settle(group, msg.is_some());
-            let Some(msg) = msg else { continue };
-            let id = whole_id(self.message_domain, &topic, &body);
-            let _ = output.blocking_send(Action::Deliver {
-                msg,
-                source,
-                topic,
-                id,
-                bytes: body,
-            });
+            let handed =
+                body.and_then(|body| Some((self.hand_on(group, &body, output, forks)?, body)));
+            match handed {
+                Some((id, body)) => {
+                    let awaiting = Awaiting {
+                        group,
+                        body,
+                        rebuilt,
+                    };
+                    self.awaiting.insert(id, awaiting);
+                }
+                None => self.conclude(group, None),
+            }
         }
         for link in self.env.penalties.drain() {
             if let Some(peer) = self.peers.get(&link) {
@@ -682,6 +664,62 @@ impl<E: EthSpec> Session<E> {
                 let _ = output.blocking_send(Action::Penalize(peer.id));
             }
         }
+    }
+
+    /// Hands a decoded body on for consensus validation, as the whole message
+    /// `id` it is. `None`: it is not a message of its group.
+    fn hand_on(
+        &self,
+        group: GroupId,
+        body: &Body,
+        output: &tokio_mpsc::Sender<Action<E>>,
+        forks: &ForkContext,
+    ) -> Option<MessageId> {
+        let kind = KINDS.get(group.type_id.0 as usize).copied()?;
+        let record = self.catalog.types[kind.index()].host.groups.get(&group)?;
+        let source = record.source?;
+        let topic = topic(kind.whole(), self.digest);
+        let msg = (body.len() <= self.max_body)
+            .then(|| PubsubMessage::decode(&topic, body, forks).ok())
+            .flatten()
+            .filter(|msg| {
+                object_context(msg).is_some_and(|(_, context)| context == record.context)
+            })?;
+        let id = whole_id(self.message_domain, &topic, body);
+        let deliver = Action::Deliver {
+            msg,
+            source,
+            topic,
+            id: id.clone(),
+            bytes: body.clone(),
+        };
+        output.blocking_send(deliver).ok()?;
+        Some(id)
+    }
+
+    fn verdict(&mut self, id: &MessageId, passed: bool) {
+        if let Some(awaiting) = self.awaiting.remove(id) {
+            let decoded = passed.then_some((awaiting.body, awaiting.rebuilt));
+            self.conclude(awaiting.group, decoded);
+        }
+    }
+
+    /// Ends level 2 of `group`. `decoded`: its body and chunks, once consensus
+    /// accepted the body. `None`: the group failed.
+    fn conclude(&mut self, group: GroupId, decoded: Option<(Body, PreallocVec<Chunk>)>) {
+        let passed = decoded.is_some();
+        let (body, rebuilt) = decoded.unzip();
+        self.node.on_decoded(
+            group,
+            body,
+            rebuilt
+                .as_ref()
+                .map_or(&[][..], |rebuilt| rebuilt.as_slice()),
+            &mut self.env,
+            &mut self.catalog,
+            &mut self.rng,
+        );
+        self.ranking.settle(group, passed);
     }
 
     fn write(&mut self, track: Option<GroupId>) -> bool {
@@ -775,6 +813,7 @@ impl<E: EthSpec> Session<E> {
                         }
                     }
                 }
+                Ok(Some(Command::Verdict(id, passed))) => self.verdict(&id, passed),
                 Ok(Some(Command::Publish(p))) => {
                     covered =
                         p.kind == Kind::Aggregate && self.ranking.local_is_covered::<E>(&p.context);
@@ -901,6 +940,7 @@ fn send_chunk(catalog: &mut Catalog, ep: &Endpoint, chunk: &Chunk) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use seacast_core::GroupState;
     use seacast_gossipsub::split_attached;
     use types::{ForkName, Hash256, MainnetEthSpec, Slot};
 
@@ -939,6 +979,7 @@ mod tests {
         let input = include_bytes!("../../../tests/fixtures/prysm_aggregate_parity.bin");
         let mut bytes = &input[..];
         let (tx, mut rx) = tokio_mpsc::channel(8);
+        let mut decoded = None;
         while !bytes.is_empty() {
             let (len, rest) = bytes.split_first_chunk::<4>().unwrap();
             let (wire, next) = rest.split_at(u32::from_le_bytes(*len) as usize);
@@ -979,8 +1020,10 @@ mod tests {
                 );
             }
             host.validate(&tx, &forks);
+            decoded = Some(group);
         }
-        let Action::Deliver { msg, bytes, .. } = rx.try_recv().expect("reconstructed") else {
+        let group = decoded.expect("chunks");
+        let Action::Deliver { msg, bytes, id, .. } = rx.try_recv().expect("reconstructed") else {
             panic!("expected whole aggregate")
         };
         assert!(matches!(
@@ -992,6 +1035,14 @@ mod tests {
             hex::encode(seacast_codec::sha256(&bytes)),
             "2046372c40830fe8998f9ae1bfe372957f2ffd0270de3190cf0dad31fd9f0b17"
         );
+        assert!(rx.try_recv().is_err());
+
+        // The group stays in its decode until the consensus verdict.
+        assert_eq!(host.node.group_state(&group), Some(GroupState::Decoding));
+        assert!(!host.ranking.settled(&group));
+        host.verdict(&id, true);
+        assert_eq!(host.node.group_state(&group), Some(GroupState::Complete));
+        assert!(host.ranking.settled(&group));
         assert!(rx.try_recv().is_err());
     }
 

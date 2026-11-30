@@ -9,7 +9,7 @@ pub(super) use receipts::{Receipts, Whole};
 
 use super::PubsubMessage;
 use crate::{
-    GossipTopic, NetworkConfig, TopicHash,
+    GossipTopic, MessageAcceptance, NetworkConfig, TopicHash,
     types::{GossipEncoding, GossipKind},
 };
 use behaviour::Control;
@@ -204,6 +204,8 @@ enum Command {
     Reset(Arc<Endpoint>),
     Invalid(Arc<Endpoint>),
     Publish(Publication),
+    /// The consensus verdict on a whole message: whether it was accepted.
+    Verdict(MessageId, bool),
 }
 
 pub(super) enum Action<E: EthSpec> {
@@ -455,6 +457,25 @@ impl<E: EthSpec> Router<E> {
                 .and_then(|eps| eps[topic.kind.index()].as_ref())
         {
             ep.read::<E>(stream, topic, w.commands.clone(), &self.streams);
+        }
+    }
+
+    /// The consensus verdict on the whole message `id`, for the group decoded
+    /// to it.
+    pub(super) fn verdict(&self, id: &MessageId, verdict: MessageAcceptance) {
+        let passed = verdict == MessageAcceptance::Accept;
+        for worker in self.workers.values() {
+            let command = Command::Verdict(id.clone(), passed);
+            if worker.commands.try_send(command).is_err() {
+                tracing::warn!(%id, "SEACAST verdict was not queued");
+            }
+        }
+    }
+
+    /// The verdict on a whole copy stands for a reconstruction of it.
+    pub(super) fn whole_verdict(&mut self, id: &MessageId, verdict: MessageAcceptance) {
+        if self.receipts.whole_validated(id, verdict) {
+            self.verdict(id, verdict);
         }
     }
 
